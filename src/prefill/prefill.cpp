@@ -747,8 +747,20 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = 0;
+    // D21 (STRATA_STAGER_COPY_THREADS=N, opt-in, off by default): at most N of the stager threads copy a RAM blob into its
+    // pinned buffer at the same moment; the others wait, and the threads that read experts from the files go on.  Measured
+    // on this PC (bus_probe, G8): N threads memcpy-ing from RAM take the bus from the DMA beside them - 4 threads cost 6%,
+    // 8 cost 17%, 16 cost 35% of the 11.6 GB/s - while the file reads need many threads in flight (they wait for the drive).
+    int copy_cap = 0;
+    int copy_active = 0;
+    std::mutex copy_mu;
+    std::condition_variable copy_cv;
 
     bool init(size_t blob_bytes, int nthreads) {
+        if (const char* v = std::getenv("STRATA_STAGER_COPY_THREADS")) copy_cap = std::clamp(std::atoi(v), 0, 64);
+        if (copy_cap > 0)
+            std::fprintf(stderr, "prefill: at most %d stager threads copy RAM blobs at once of %d (STRATA_STAGER_COPY_THREADS); file reads keep all\n",
+                         copy_cap, nthreads);
         if (const char* v = std::getenv("STRATA_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
@@ -832,9 +844,18 @@ struct Stager {
                 for (int i = j; i < j + k; ++i) {
                     const Job& jb = jobs[(size_t) i];
                     if (jb.from == nullptr) {
+                        if (copy_cap > 0) {   // D21: wait for one of the copy_cap places before touching the bus's memory
+                            std::unique_lock<std::mutex> lk(copy_mu);
+                            copy_cv.wait(lk, [&] { return copy_active < copy_cap; });
+                            ++copy_active;
+                        }
                         const auto t0 = mv ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                         std::memcpy(buf[i % kRing], jb.src, jb.bytes);
                         if (mv) { g_mv.cp_us += mv_us(t0); g_mv.cp_bytes += (int64_t) jb.bytes; ++g_mv.cp_n; }
+                        if (copy_cap > 0) {
+                            { std::lock_guard<std::mutex> lk(copy_mu); --copy_active; }
+                            copy_cv.notify_one();
+                        }
                         continue;
                     }
                     from = jb.from;

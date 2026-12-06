@@ -2081,6 +2081,7 @@ void FileExpertSource::prefetch(int64_t layer, const int64_t* experts, int64_t n
                 } else {
                     todo.push_back({v, layer, e, stage_buf_[v].get()});
                 }
+                warm_need_.fetch_add(1, std::memory_order_relaxed);   // a decode read from the files: warm_hits_'s denominator (STRATA_WARM_STATS)
                 if (warm_stamp_) {
                     const uint32_t s = warm_stamp_[index].load(std::memory_order_relaxed);
                     if (s != 0 && (uint64_t) s + 3 >= epoch_ + 1) warm_hits_.fetch_add(1, std::memory_order_relaxed);

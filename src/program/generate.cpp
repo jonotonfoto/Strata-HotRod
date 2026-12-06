@@ -2665,6 +2665,13 @@ static bool ram_upkeep_gap_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_RAM_UPKEEP_GAP"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
 }
+// STRATA_WARM_STATS=1 (opt-in diagnostic, serve only): one line per request - of the decode's reads from the files, how many
+// the look-ahead had guessed in the last three layers.  The ceiling of reading those guesses ahead (STRATA_IO_PREFETCH_WIN,
+// docs/SPEED_DECLINE_PLAN.md, fix 6), before that read-ahead exists on Windows.  Prints only; changes no work.
+static bool warm_stats_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_WARM_STATS"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
 // (the same variable the decode loop reads for its own static: how many experts STRATA_RAM_ADAPT may move before a window)
 static int ram_adapt_env_n() {
     static const int n = [] { const char* e = std::getenv("STRATA_RAM_ADAPT"); return e != nullptr ? std::max(0, std::atoi(e)) : 0; }();
@@ -18370,6 +18377,21 @@ int main(int argc, char** argv) {
                              (long long) (la_pred - prev_pred), (long long) (la_skip - prev_skip), promo_txt, drive.d.lookahead == nullptr ? " [look-ahead off]" : "");
                 prev_rounds = life_rounds; prev_swaps = life_swaps; prev_quality = life_quality; prev_pred = la_pred; prev_skip = la_skip;
                 prev_evict = ram_ev; prev_promo = promo_n; prev_promo_hits = promo_hit; prev_promo_skips = promo_skip;
+            }
+            // STRATA_WARM_STATS=1: of this request's decode reads from the files, how many the look-ahead had guessed beforehand
+            // (FileExpertSource::warm stamps a guess for an expert outside VRAM and RAM; prefetch counts a read it has to start
+            // and whether that expert's stamp is at most three layers old)
+            if (warm_stats_env()) {
+                static int64_t prev_warmed = 0, prev_hits = 0, prev_need = 0, prev_file_reads = 0;
+                const int64_t warmed = src.warmed(), hits = src.warmed_hits(), need = src.warmed_need(), freads = src.file_reads();
+                const int64_t d_need = need - prev_need, d_hits = hits - prev_hits;
+                std::fprintf(stderr, "strata serve: read-ahead coverage (STRATA_WARM_STATS): %lld guesses for experts outside the RAM copy, "
+                                     "%lld decode reads from the files started, %lld of them guessed beforehand (%.1f%%); "
+                                     "%lld file-tier blobs handed out; io prefetch %s\n",
+                             (long long) (warmed - prev_warmed), (long long) d_need, (long long) d_hits,
+                             d_need > 0 ? 100.0 * (double) d_hits / (double) d_need : 0.0,
+                             (long long) (freads - prev_file_reads), src.io_prefetch() ? "on" : "off");
+                prev_warmed = warmed; prev_hits = hits; prev_need = need; prev_file_reads = freads;
             }
             // a low draft acceptance is a silent slowdown (solid.cpp's page: an MTP head drafting at 0.19 runs about 2x slower): said once, with its numbers and
             // what to check.  Typical here 0.55 to 0.8; 300 drafts offered make the share a fair reading.

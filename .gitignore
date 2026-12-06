@@ -77,3 +77,16 @@ data/predictor-*.txt
 # local config backups made before editing a serve config
 *.json.bak
 *.json.bak-*
+
+# HotRod: state the engine learns and writes on this machine, local backups, raw measurement runs
+/*.bin
+/prompt-trace*.jsonl
+/ram-reserve.json
+/standin-tune-*.txt
+/standin-tune-*.txt.gate
+/backups/
+/.claude/
+*.bak-*
+*.bak_*
+/tools/prefill_timing/*
+!/tools/prefill_timing/*.py

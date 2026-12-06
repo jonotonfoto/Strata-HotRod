@@ -174,6 +174,8 @@ LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-w
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
 LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a short period (#1753)
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+REREAD_KEEP = 8                  # "reread_trace": the plain requests remembered (prompt + answer ids each)
+REREAD_SHOW = 24                 # ... and the tokens shown of each side where a prompt leaves one
 
 
 def reasoning_repeat_coverage(text):
@@ -3855,6 +3857,8 @@ class Service:
         self.ptrace = None                            # the prompt trace (config "prompt_trace_path"; off when None)
         self.anchor_markers = ()                      # config "prompt_cache_anchor": texts the anchor goes before (off when empty)
         self.anchor_cache = collections.OrderedDict()  # Service.anchor_tokens: the text before the marker -> (N, hash of ids[:N])
+        self.reread_trace = False                     # config "reread_trace" / STRATA_REREAD_TRACE=1: Service.reread_note
+        self.reread_seqs = collections.deque(maxlen=REREAD_KEEP)   # (prompt ids, generated ids) of the last plain requests
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
@@ -4980,6 +4984,43 @@ class Service:
                     req["_strata_anchor"] = n
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
+    def reread_note(self, ids, raw_ids, plain: bool) -> None:
+        """"reread_trace" (opt-in diagnostic, off by default): when this request's prompt leaves an earlier request's
+        answer partway - the engine then resumes at that answer's start and reads it again - say at which token of the
+        answer, and whether the two sides are the same text cut into other tokens or other text, with both sides' first
+        tokens and text.  Then this request is remembered (only a plain pass: the engine then holds exactly the prompt and
+        what was generated).  Only prints; nothing a request gets changes."""
+        try:
+            best, bn = None, -1
+            for prompt, gen in self.reread_seqs:
+                full = prompt + gen
+                n = prompt_trace.common_tokens(ids, full)
+                if n > bn:
+                    best, bn = (prompt, gen, full), n
+            if best is not None:
+                prompt, gen, full = best
+                start = len(prompt)
+                if gen and start - 8 <= bn < len(full) - 1 and bn < len(ids) - 1:
+                    was, now = full[bn:bn + REREAD_SHOW], ids[bn:bn + REREAD_SHOW]
+                    tw, tn = self.tok.decode(was), self.tok.decode(now)
+                    m = min(len(tw), len(tn))
+                    kind = "the same text in other tokens" if tw[:m] == tn[:m] else "other text"
+                    line = (f"reread trace: the prompt leaves an answer of {len(gen)} tokens at its token {bn - start} "
+                            f"({kind}); before {self.tok.decode(full[max(0, bn - 16):bn])!r}; "
+                            f"written {was[:6]} {tw!r}; now {now[:6]} {tn!r}")
+                    print(f"[strata] {line}", flush=True)
+                    log = getattr(self.engine, "log", None)     # the engine's log file too (this server's prints
+                    if hasattr(log, "write"):                   # reach only its console)
+                        try:
+                            log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+                            log.flush()
+                        except (OSError, ValueError):
+                            pass
+        except Exception as e:                      # a diagnostic never fails a request
+            print(f"[strata] reread trace: {e!r}", flush=True)
+        if plain:
+            self.reread_seqs.append((list(ids), list(raw_ids)))
+
     def anchor_tokens(self, messages, tools, kwargs, ids) -> int:
         """"prompt_cache_anchor" (opt-in): the prompt's token count up to the first configured marker text found in the
         system message - where the unchanging part of a client's system prompt ends (Hermes: its skills index, memory and
@@ -5665,6 +5706,9 @@ class Service:
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
+                            if self.reread_trace and not par and not warm:   # (opt-in diagnostic)
+                                self.reread_note(ids, raw_ids, finish in ("stop", "length") and not cancel.is_set()
+                                                 and len(segments) <= 1 and not recovery_count and not emb)
                         st["busy"] = False
                         st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
                         st.pop("tool", None)
@@ -8393,6 +8437,12 @@ def main() -> int:
     if svc.anchor_markers:
         print(f"[strata] prompt cache anchor on: a checkpoint before {' / '.join(map(repr, svc.anchor_markers))} in the "
               "system prompt", flush=True)
+    # "reread_trace" (or STRATA_REREAD_TRACE=1; off by default): a diagnostic line whenever a prompt leaves an earlier answer
+    # partway, so the engine reads that answer again (Service.reread_note).  Only prints.
+    svc.reread_trace = cfg.get("reread_trace") is True or os.environ.get("STRATA_REREAD_TRACE") == "1"
+    if svc.reread_trace:
+        print(f"[strata] reread trace on: a line for every prompt that leaves an earlier answer partway (the last "
+              f"{REREAD_KEEP} plain requests are kept)", flush=True)
     # "prompt_cache_path": the prompt cache on disk (serve/prompt_cache.py): a long prompt that had to be read is saved by itself, and
     # restored by itself before a request that continues it, also after a restart.  An entry carries a fingerprint of the engine
     # file, its arguments and the model, so a rebuilt engine or another setting never restores an old one.

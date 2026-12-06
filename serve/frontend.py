@@ -15,6 +15,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -501,25 +502,131 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
-def tool_arguments(raw) -> dict:
+# Config "tool_args_key_order" (opt-in; STRATA_TOOL_ARGS_ORDER=1 in the server's environment also turns it on; off by
+# default): Hermes writes a tool call's arguments with the keys sorted - json.dumps(json.loads(text), sort_keys=True)
+# is its canonical wire form - while the model wrote them in its schema's order, and the template prints the arguments
+# in the order it receives them.  A call sent back sorted therefore makes the prompt diverge from the text the engine
+# holds at the first reordered key, and the whole answer (reasoning and call) is read again: 4 of 4 in the 30 Nov
+# measurement, 105 of 726 live turns.  With the switch on, every call this server generates is remembered under its
+# canonical key (remember_tool_call, called from Service._run), and a call in a client's history whose canonical key
+# matches is rendered with the arguments in the order the model wrote them; keys and values never change, only their
+# order.  Off (the default), nothing is remembered and the arguments are used exactly as sent.
+TOOL_ARGS_KEY_ORDER = os.environ.get("STRATA_TOOL_ARGS_ORDER") == "1"
+_TOOL_CALLS_MAX = 512                                       # the most generated calls kept; the oldest is dropped first
+_TOOL_CALL_ARGS: "OrderedDict[tuple, dict]" = OrderedDict()  # (tool name, canonical json) -> the arguments as generated
+_TOOL_CALL_ARGS_LOCK = threading.Lock()
+
+
+def _canonical_args(name: str, arguments: dict) -> tuple:
+    """The key a generated call is remembered under: the tool's name and its arguments in the canonical form a client
+    sends them back in (json.dumps sort_keys=True, compact, ensure_ascii=False).  Raises on anything that is not
+    JSON-serialisable; the callers treat that as "no key"."""
+    return (name, json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
+def remember_tool_call(name, arguments) -> None:
+    """A call this server generated -> remembered with the arguments in the order the model wrote them (nested objects
+    included), under the canonical key (config "tool_args_key_order"; with the switch off this does nothing).  The
+    last _TOOL_CALLS_MAX calls are kept, the oldest dropped.  A failure here is never fatal: the call just is not
+    remembered, and the arguments are restored by the schema's order or not at all."""
+    if not TOOL_ARGS_KEY_ORDER:
+        return
+    try:
+        key = _canonical_args(name, arguments)
+        with _TOOL_CALL_ARGS_LOCK:
+            _TOOL_CALL_ARGS[key] = copy.deepcopy(arguments)
+            _TOOL_CALL_ARGS.move_to_end(key)
+            while len(_TOOL_CALL_ARGS) > _TOOL_CALLS_MAX:
+                _TOOL_CALL_ARGS.popitem(last=False)
+    except Exception:                                       # noqa: BLE001 - an extra: never break a request to remember a call
+        LOGGER.debug("tool call not remembered for the key-order restore", exc_info=True)
+
+
+def _remembered_args(name: str, arguments: dict):
+    """The arguments this server generated for the same call (the same name, the same canonical key), in the order the
+    model wrote them; None when there is no such call remembered."""
+    try:
+        key = _canonical_args(name, arguments)
+    except (TypeError, ValueError):
+        return None
+    with _TOOL_CALL_ARGS_LOCK:
+        return _TOOL_CALL_ARGS.get(key)
+
+
+def _schema_order(arguments: dict, prop_names) -> dict:
+    """The fallback when the call is not one this server remembers: the top-level keys in the tool schema's property
+    order; keys the schema does not have keep the order they came in, after the known ones.  The values are the same
+    objects."""
+    pos = {k: i for i, k in enumerate(prop_names)}
+    known = sorted((k for k in arguments if k in pos), key=pos.__getitem__)
+    unknown = [k for k in arguments if k not in pos]
+    return {**{k: arguments[k] for k in known}, **{k: arguments[k] for k in unknown}}
+
+
+def _restore_key_order(arguments, name, orders):
+    """A call's arguments from a client's history with the config's "tool_args_key_order" on: the order this server
+    generated them in when the call is one it generated (the remembered arguments back), else the tool schema's
+    property order (orders: name -> the properties' order of the request's tools).  The switch off, no name, or any
+    failure leaves the arguments as sent: the same keys and values in the order the client wrote."""
+    if not TOOL_ARGS_KEY_ORDER or not isinstance(arguments, dict) or not isinstance(name, str) or not name:
+        return arguments
+    try:
+        stored = _remembered_args(name, arguments)
+        if stored is not None:
+            return stored
+        if orders and name in orders:
+            return _schema_order(arguments, orders[name])
+    except Exception:                                       # noqa: BLE001 - the restore is an extra: as sent, never fatal
+        LOGGER.debug("tool call arguments' order not restored", exc_info=True)
+    return arguments
+
+
+def _tool_prop_orders(raw_tools, wrapper: str | None):
+    """The request's tools as name -> the property order of their schema ("parameters" in the OpenAI shape,
+    "input_schema" in the Anthropic one), for _restore_key_order's fallback; None when there is nothing usable.  Read
+    without the request's own validation: a malformed "tools" fails the request later, as before, and never here."""
+    try:
+        out = {}
+        for t in raw_tools or []:
+            if not isinstance(t, dict):
+                continue
+            fn = t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t
+            if not isinstance(fn, dict):
+                continue
+            name = fn.get("name")
+            schema = fn.get("parameters" if wrapper else "input_schema")
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            if isinstance(name, str) and name and isinstance(props, dict):
+                out[name] = list(props)
+        return out or None
+    except Exception:                                       # noqa: BLE001 - a hint only: the fallback simply stays off
+        return None
+
+
+def tool_arguments(raw, name=None, orders=None) -> dict:
     """A call's arguments from a client's history -> the mapping the template renders (both APIs).  A JSON object
     (as text or already parsed) is used as it is; empty is {}; anything else (cut-off or malformed JSON, a list, a
-    number) is kept as text under "arguments" instead of refusing the whole conversation (#510)."""
+    number) is kept as text under "arguments" instead of refusing the whole conversation (#510).  `name` and `orders`
+    (the request's tools as name -> their schema's property order) put the keys of a call this server generated back
+    in the order the model wrote them, with the config's "tool_args_key_order" on; off, they are used as they come."""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}
     if isinstance(raw, dict):
-        return raw
+        return _restore_key_order(raw, name, orders)
     if isinstance(raw, str):
         try:
             value = json.loads(raw)
         except ValueError:
             return {"arguments": raw}
-        return value if isinstance(value, dict) else {"arguments": raw}
+        if isinstance(value, dict):
+            return _restore_key_order(value, name, orders)
+        return {"arguments": raw}
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+    orders = _tool_prop_orders(req.get("tools"), "function") if TOOL_ARGS_KEY_ORDER else None
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -538,7 +645,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                calls.append({"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}})
+                calls.append({"function": {"name": fn.get("name"),
+                                           "arguments": tool_arguments(fn.get("arguments"), fn.get("name"), orders)}})
             out["tool_calls"] = calls
         messages.append(out)
     tools = [t.get("function", t) if t.get("type") == "function" else t
@@ -617,6 +725,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     declared = _tool_list(req.get("tools"), None)
+    orders = _tool_prop_orders(req.get("tools"), None) if TOOL_ARGS_KEY_ORDER else None
     # #4663: a `defer_loading` tool stays out of the prompt's tool list until a tool_reference loads it
     deferred = {t["name"]: _anthropic_tool(t) for t in declared if t.get("defer_loading")}
     messages = []
@@ -644,7 +753,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                calls.append({"function": {"name": block.get("name"),
+                                           "arguments": tool_arguments(block.get("input"), block.get("name"), orders)}})
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.

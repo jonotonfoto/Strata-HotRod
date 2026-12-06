@@ -69,6 +69,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             tool_choice_of, unmark_think_literals)
+from serve import frontend as _fe  # noqa: E402  (the module of the "tool_args_key_order" flag: cut() reads it at run time)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
@@ -5142,6 +5143,10 @@ class Service:
 
         def cut(evs):
             """The events with the answer's text cut at a stop string (OpenAI stop, Anthropic stop_sequences)."""
+            if _fe.TOOL_ARGS_KEY_ORDER:              # "tool_args_key_order": remember the calls this server generated,
+                for ev in evs:                       # in the order the model wrote them, so a call that comes back
+                    if ev.kind == "tool_call" and ev.call is not None:   # sorted can be put back (frontend.remember_tool_call)
+                        _fe.remember_tool_call(ev.call.name, ev.call.arguments)
             if stops is None:
                 return evs
             out = []
@@ -8357,6 +8362,14 @@ def main() -> int:
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
+    # "tool_args_key_order" (or STRATA_TOOL_ARGS_ORDER=1 in the server's environment; off by default): the calls this server
+    # generates are remembered in the order the model wrote their argument keys, and a history sent back with the keys
+    # sorted (Hermes canonicalises them) is put back in that order, so the template prints the text the engine holds (A18).
+    tako = cfg.get("tool_args_key_order")
+    if tako is not None and not isinstance(tako, bool):
+        raise SystemExit(f"[strata] config \"tool_args_key_order\" must be true or false, not {tako!r}")
+    if tako is not None:
+        _fe.TOOL_ARGS_KEY_ORDER = tako
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")

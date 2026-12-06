@@ -949,6 +949,48 @@ def function_end(text: str) -> int:
             return -1
 
 
+def param_name(raw: str) -> str:
+    """`<parameter=NAME>`'s NAME.  A garbled opener - the model's `<parameter=NAME` then a line break or another tag
+    before the first `>` - keeps only NAME: the tag text after it never becomes part of the key."""
+    cut = min((i for i in (raw.find("\n"), raw.find("<")) if i >= 0), default=-1)
+    return raw if cut < 0 else raw[:cut].strip()
+
+
+def unclosed_value_end(text: str, final: bool = False) -> int:
+    """A parameter value whose `</parameter>` the model left out - it wrote `</function>` (and `</tool_call>`) right
+    after the value, or a garbled closer such as `</</function>`: where the value ends, at that `</function>` less a
+    dangling start of `</parameter>` (`</`, `</param`) right before it.  Only a `</function>` that nothing but
+    `</tool_call>` follows counts (`final`: the output has ended, so nothing may follow it at all; while streaming, a
+    follower still arriving keeps the candidate).  -1: no such end."""
+    at = text.find(FUNC_END)
+    while at >= 0:
+        after = text[at + len(FUNC_END):].strip()
+        if (not after or CALL_END.startswith(after) or
+                (after.startswith(CALL_END) and (not final or not after[len(CALL_END):].strip()))):
+            k = at
+            for n in range(len(PARAM_END) - 1, 1, -1):    # a dangling `</` .. `</parameter` before it
+                if text[:k].endswith(PARAM_END[:n]):
+                    k -= n
+                    break
+            return k
+        at = text.find(FUNC_END, at + 1)
+    return -1
+
+
+def dangling_closer(text: str) -> int:
+    """Streaming: where `text` ends on the start of a garbled closer that may still turn into `</</function>` (a
+    dangling `</` .. `</parameter` and whatever of `</function>` has arrived after it) - held until the next delta
+    shows what it is.  -1: none."""
+    for m in range(len(FUNC_END) - 1, -1, -1):
+        if not text.endswith(FUNC_END[:m]):
+            continue
+        head = text[:len(text) - m]
+        for n in range(len(PARAM_END) - 1, 1, -1):
+            if head.endswith(PARAM_END[:n]):
+                return len(head) - n
+    return -1
+
+
 _JSON_FENCE = re.compile(r"```[ \t]*(?:json)?[ \t]*\r?\n\s*", re.I)
 
 
@@ -990,11 +1032,15 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     args = {}
     while "<parameter=" in rest:
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
-        pname = rest[:rest.index(">")]
+        pname = param_name(rest[:rest.index(">")])
         rest = rest[rest.index(">") + 1:]
         end = param_end(rest, final=True)
-        value = rest[:end] if end >= 0 else rest
-        rest = rest[end + len(PARAM_END):] if end >= 0 else ""
+        if end < 0:                         # no `</parameter>`: a value the model closed with `</function>` ends there
+            end = unclosed_value_end(rest, final=True)
+            value, rest = (rest[:end], "") if end >= 0 else (rest, "")
+        else:
+            value = rest[:end]
+            rest = rest[end + len(PARAM_END):]
         if value.startswith("\n"):
             value = value[1:]
         if value.endswith("\n"):
@@ -1233,7 +1279,7 @@ class OutputParser:
                     b = stripped.find(">")
                     if b < 0:
                         return out
-                    pname = stripped[11:b]
+                    pname = param_name(stripped[11:b])
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1
@@ -1266,7 +1312,13 @@ class OutputParser:
                     self.ss = "between"
                     continue
                 # an undecided </parameter> (-2) is held from its start, like a tag still arriving
-                safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
+                safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END, FUNC_END))
+                cut = unclosed_value_end(rest)   # the call's </function> with no </parameter> before it: the value
+                if cut >= 0:                     # may end there (finish() decides) - never sent as part of it
+                    safe = min(safe, cut)
+                cut = dangling_closer(rest)      # ... and a garbled closer still arriving (`</` before `</function>`)
+                if cut >= 0:
+                    safe = min(safe, cut)
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -1565,11 +1617,26 @@ class OutputParser:
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             out += self._scan()                 # the output ended inside a call that was already announced
+            fixed = self._closed_body() if self.ss != "done" else None
+            if fixed is not None:               # its last value had no </parameter>: the scan goes on over the
+                self.buf = fixed                # mended body (the same text up to where it stopped sending)
+                out += self._scan()
+                if self.ss == "done":
+                    call = parse_tool_call(fixed, self.schemas.get(self.scall.name))
+                    call.id = self.scall.id
+                    out.append(Event("tool_call", call=call))
+                    self.buf = ""
+                    self._reset_scan()
+                    self.state, self.lead = "content", True
+                    return out
             if self.ss == "done":               # only its </tool_call> is missing: the call itself is whole
                 out.append(Event("tool_call", call=self.scall))
             self.buf = ""
             self._reset_scan()
             return out
+        if self.state == "call" and not self.bare and (fixed := self._closed_body()) is not None:
+            self.buf = ""                       # the same mend without streaming: the call it is, not its text
+            return out + self._finish_call(fixed)
         if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
         if self.buf:
@@ -1579,6 +1646,21 @@ class OutputParser:
             out.append(Event(kind, text))
             self.buf = ""
         return out
+
+    def _closed_body(self) -> str | None:
+        """The output ended inside a call that the model did close with `</function>` (and `</tool_call>`), but its
+        last parameter has no `</parameter>` (or a garbled one, `</</function>`): the call body with that
+        `</parameter>` put in, so it parses whole.  None when the call is not of that kind - one the output ended
+        inside (cut by max tokens) stays unfinished (#211), and a body already whole is not changed."""
+        body = self.buf
+        if not body.lstrip().startswith(FUNC_START) or function_end(body) >= 0:
+            return None
+        k = unclosed_value_end(body, final=True)
+        if k < 0:
+            return None
+        head = body[:k]
+        fixed = head + ("" if head.endswith("\n") else "\n") + PARAM_END + "\n" + FUNC_END
+        return fixed if function_end(fixed) == len(fixed) else None
 
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not

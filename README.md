@@ -728,11 +728,11 @@ running engine cannot be replaced). Your models, configs, `.bat` launchers and v
 replaced file gets a copy under `backups/update-<date>/`. What each update brought and what to switch on:
 [Update/CHANGELOG.md](Update/CHANGELOG.md).
 
-Newest: prompts are read faster with the opt-in per-request read plan (`STRATA_PREFILL_PLAN2`): on an RTX 4080
-SUPER 16 GB with UD-Q4_K_XL a 12.5K-token read went from 25.1 to 16.7 s and a 90K-token read from 137 to 96 s.
-How to switch it on, with a procedure for 12 GB cards (not measured there):
-[docs/SPEED_FIXES_SETUP.md](docs/SPEED_FIXES_SETUP.md), section 3a; the record:
-[docs/PREFILL_PLAN.md](docs/PREFILL_PLAN.md).
+Newest: the fork merged 87 commits of the original HotRod (github.com/sangharshadhyeta/Strata-HotRod, main up to
+640ae910f, 6 Dec 2026). The fork's Windows overwrite fix for learned-state files (since 25 Nov) is replaced by
+HotRod's version of it (issue #8); `STRATA_TAIL_GUARD` is on by default (issue #9). A before/after measurement on
+an RTX 4080 SUPER 16 GB showed no speed change — all differences within run spread. What to switch on (a profile
+that keeps history between restarts) and what not to switch on: [Update/CHANGELOG.md](Update/CHANGELOG.md).
 
 Got this repo the old way (no `Update/` folder)? Bootstrap once: download the repo zip,
 copy just the `Update/` folder into your install root, run `Update/update.bat`.

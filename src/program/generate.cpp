@@ -10171,6 +10171,9 @@ int main(int argc, char** argv) {
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         std::vector<ConvCheckpoint> checks;
+        // anchor=N (opt-in, the server's "prompt_cache_anchor"): the anchor the current request names, or -1.  The
+        // retention below keeps the checkpoint after an anchor at the chain's start (the system-prompt root) as well.
+        int64_t anchor_len = -1;
         // STRATA_CKPT_POOL: the dropped checkpoints' storage, reused.  STRATA_SLOT_CKPT_MOVE turns it on too: a moved
         // checkpoint frees nothing at the next prune, so every save would fault in fresh pages (17 -> 40-60 ms)
         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env());
@@ -10640,6 +10643,25 @@ int main(int argc, char** argv) {
                         for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
                         break;
                     }
+                // anchor=N: the anchor is the chain's start (index 0, the root the policy keeps); the checkpoint at the
+                // end of the system prompt after it - the first turn boundary past the anchor, which a new chat of the
+                // same client resumes from - stays too.  Flags only when the chain starts at the request's anchor and
+                // holds that checkpoint: nothing changes without
+                if (anchor_len > 0 && o.turn_token >= 0 && checks.size() >= 3 &&
+                    (int64_t) checks[0].ids.size() == anchor_len) {
+                    int64_t root_len = -1;
+                    for (int64_t i = anchor_len; i < (int64_t) cur.size(); ++i)
+                        if (cur[(size_t) i] == o.turn_token) { root_len = i; break; }
+                    for (size_t j = 1; j < checks.size() && root_len > 0; ++j)
+                        if ((int64_t) checks[j].ids.size() == root_len) {
+                            if (!pin_flags) {
+                                pin_flags.reset(new bool[checks.size()]);
+                                for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                            }
+                            pin_flags[j] = true;
+                            break;
+                        }
+                }
                 std::vector<int64_t> lens;
                 for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
                 const size_t victim = o.prompt_cache_spread
@@ -14410,6 +14432,10 @@ int main(int argc, char** argv) {
             // a parked conversation holding it stays parked) and a later request that resumes from it does not park the
             // branch it leaves: N queries cost one prefix, not N.  Absent = as before.
             int64_t req_pin = 0;
+            // anchor=N (opt-in, the server's "prompt_cache_anchor"): one more checkpoint at N, where the unchanging part of
+            // the system prompt ends.  Unlike pin=N it is an ordinary checkpoint: parked, borrowed and resumed from as any
+            // other; the retention keeps it and the system-prompt root after it.  Absent = as before.
+            int64_t req_anchor = 0;
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = (tuner_on && tuner_minp >= 0.0) ? tuner_minp : o.spec_min_p;
@@ -14461,6 +14487,7 @@ int main(int argc, char** argv) {
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+                    else if (key == "anchor") req_anchor = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -16409,7 +16436,10 @@ int main(int argc, char** argv) {
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
             int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
+            // anchor=N: a read that resumed from the anchor (inside the system prompt) crosses the system prompt's end too,
+            // so its root is saved as on a read from token 0
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 &&
+                (read_from == 0 || resumed_from0 || (req_anchor > 0 && read_from > 0 && read_from <= req_anchor)))
                 for (int64_t i = 1; i < last_turn; ++i)
                     if (ids[(size_t) i] == o.turn_token) {
                         if (i >= o.prompt_cache_root) root_at = i;
@@ -16445,9 +16475,17 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
+            // anchor=N (opt-in): one more checkpoint at N on a read that crosses it (from token 0, or from an earlier
+            // point); the root after it is still looked for above.  Not beside a pin of the same length.
+            anchor_len = (req_anchor > 0 && o.prompt_cache >= 3 && req_ckpt) ? req_anchor : -1;
+            int64_t anchor_at = -1;
+            if (req_anchor > 0 && o.prompt_cache >= 3 && req_ckpt && req_anchor > read_from && req_anchor < n - 1 &&
+                req_anchor != pin_at && (root_at < 0 || req_anchor < root_at))
+                anchor_at = req_anchor;
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
-            if (pin_at >= 0) {
-                cuts.push_back(pin_at);
+            if (pin_at >= 0 || anchor_at >= 0) {
+                if (pin_at >= 0) cuts.push_back(pin_at);
+                if (anchor_at >= 0) cuts.push_back(anchor_at);
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
             int64_t at = read_from;
@@ -16462,7 +16500,7 @@ int main(int argc, char** argv) {
             auto merge_from = [&](int64_t a0, int64_t to) -> int64_t {
                 if (!admit_merge_first_env() || admit_slot < 0 || max_new != 1 || batch_mtp || pipe) return -1;
                 if (hist_n > 0 && !pen_prompt) return -1;   // #4590: the merged window's prompt rows would join the reply-only penalty window
-                if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at) return -1;
+                if (to != n - 1 || to == turn_at || to == root_at || to == message_at || to == pin_at || to == anchor_at) return -1;
                 if (!req_imgs.empty() || kvg.on || peer.valid() || remote_caches || remote_opt || fs_swap) return -1;
                 if (std::getenv("STRATA_LOGPOS") != nullptr) return -1;
                 if (host_res.empty() || !pending.empty() ||
@@ -16695,13 +16733,17 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == anchor_at) &&
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
+                                                    to != anchor_at)) {   // the tail kind leaves first
                     std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                     return 1;
                 }
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                if (to == anchor_at)
+                    std::fprintf(stderr, "strata serve: anchor checkpoint at %lld tokens (prompt_cache_anchor)\n",
+                                 (long long) anchor_at);
                 if (trace && to == message_at)
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));

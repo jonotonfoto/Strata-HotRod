@@ -1369,6 +1369,11 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # "prompt_cache_anchor" (opt-in, Service.anchor_tokens): one more checkpoint where the unchanging part of the
+        # system prompt ends.  Not beside a pin.  An engine without it skips the key.  Absent = as before.
+        an = sampling.get("_strata_anchor")
+        if isinstance(an, int) and not isinstance(an, bool) and an > 0 and " pin=" not in keys:
+            keys += f" anchor={an}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -3848,6 +3853,8 @@ class Service:
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.pcache = None                            # the prompt cache on disk (config "prompt_cache_path"; off when None)
         self.ptrace = None                            # the prompt trace (config "prompt_trace_path"; off when None)
+        self.anchor_markers = ()                      # config "prompt_cache_anchor": texts the anchor goes before (off when empty)
+        self.anchor_cache = collections.OrderedDict()  # Service.anchor_tokens: the text before the marker -> (N, hash of ids[:N])
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
@@ -4965,7 +4972,47 @@ class Service:
             write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+        if req is not None:
+            req.pop("_strata_anchor", None)             # the server's own key: never taken from a client
+            if self.anchor_markers and req.get("strata_prefix") is None and not images:
+                n = self.anchor_tokens(messages, tools, kwargs, ids)
+                if n > 0:
+                    req["_strata_anchor"] = n
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
+
+    def anchor_tokens(self, messages, tools, kwargs, ids) -> int:
+        """"prompt_cache_anchor" (opt-in): the prompt's token count up to the first configured marker text found in the
+        system message - where the unchanging part of a client's system prompt ends (Hermes: its skills index, memory and
+        session lines come after it).  The engine keeps a checkpoint there (anchor=N), so a later prompt whose system
+        prompt differs only after it - another session, a memory edit, a new day - resumes there instead of at token 0.
+        The prompt is read as sent, only where the engine resumes moves; like the root checkpoint's, the split there may
+        round differently (and, with stand-ins in the read, replace other picks).  0 when there is no system
+        message, no marker in it, or no usable prefix.  Cached by the text before the marker; a cached count is used only
+        while the prompt's first tokens are the ones it was found with (other tools or another effort level: found again)."""
+        if not messages or messages[0].get("role") != "system":
+            return 0
+        text = messages[0].get("content")
+        if not isinstance(text, str):
+            return 0
+        at = -1
+        for marker in self.anchor_markers:
+            at = text.find(marker)
+            if at > 0:
+                break
+        if at <= 0:
+            return 0
+        key = hashlib.blake2b(text[:at].encode("utf-8", "surrogatepass"), digest_size=8).hexdigest()
+        hit = self.anchor_cache.get(key)
+        if hit is not None and hit[0] < len(ids) - 1 and hash(tuple(ids[:hit[0]])) == hit[1]:
+            self.anchor_cache.move_to_end(key)
+            return hit[0]
+        n = self.resolve_prefix({"message": 0, "chars": at}, messages, tools, kwargs, ids).get("tokens", 0)
+        if n > 0:
+            self.anchor_cache[key] = (n, hash(tuple(ids[:n])))
+            self.anchor_cache.move_to_end(key)
+            while len(self.anchor_cache) > 16:
+                self.anchor_cache.popitem(last=False)
+        return n
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -5678,6 +5725,15 @@ class Service:
 
 
 IMAGE_BLOCKS = ("image", "image_url", "input_image")
+
+
+def anchor_markers(value) -> tuple:
+    """Config "prompt_cache_anchor": a text or a list of texts -> the non-empty ones as a tuple (empty: off)."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return ()
+    return tuple(v for v in value if isinstance(v, str) and v.strip())
 
 
 def probe_messages(messages):
@@ -8331,6 +8387,12 @@ def main() -> int:
     svc.ptrace = prompt_trace.from_config(cfg, str(ROOT))
     if svc.ptrace is not None:
         print(f"[strata] prompt trace on: {svc.ptrace.path} (hashes and lengths of the prompt's pieces, no text)", flush=True)
+    # "prompt_cache_anchor" (opt-in, off by default): a text, or a list of them, inside the client's system prompt where
+    # its unchanging part ends - the first one found wins.  The engine keeps one more checkpoint there (Service.anchor_tokens).
+    svc.anchor_markers = anchor_markers(cfg.get("prompt_cache_anchor"))
+    if svc.anchor_markers:
+        print(f"[strata] prompt cache anchor on: a checkpoint before {' / '.join(map(repr, svc.anchor_markers))} in the "
+              "system prompt", flush=True)
     # "prompt_cache_path": the prompt cache on disk (serve/prompt_cache.py): a long prompt that had to be read is saved by itself, and
     # restored by itself before a request that continues it, also after a restart.  An entry carries a fingerprint of the engine
     # file, its arguments and the model, so a rebuilt engine or another setting never restores an old one.

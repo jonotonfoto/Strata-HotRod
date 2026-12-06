@@ -671,6 +671,19 @@ private:
     bool ar_on() const { return all_resident_ && !ar_off_; }
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
+#if defined(STRATA_GPU_SYCL)
+    /// #5160 / #6016 (upstream bba1a0e92): this verifier's wait record (strata/core/window_wait.hpp), 4 words of mapped host memory.
+    /// A GPU wait on the host that runs out writes it; stage_inputs() arms it with the window's epoch; wait_failed() reads it and
+    /// fails the window (its tokens are never returned or committed) instead of letting the GPU go on with stale expert rows.
+    uint32_t* h_wrec_ = nullptr; uint32_t* m_wrec_ = nullptr;
+    uint32_t wepoch_ = 0;
+    double wpool_ms_ = 0;   ///< the slowest CPU step of the current window (ms), for the message
+    bool wait_failed(int64_t pos0, int T, int G, bool drain, std::string& err);
+    bool drain_failed_window(int timeout_ms);
+public:
+    int64_t waits_expired = 0;   ///< windows discarded because a GPU wait on the host ran out
+private:
+#endif
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     uint32_t* skip_ = nullptr;            ///< E-6: per group, the ring whose plan the device built (0: the host's)
@@ -703,6 +716,25 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+#if defined(STRATA_GPU_SYCL)
+public:
+    /// SYCL engine: capture every window graph now (one per window size) instead of on first use, so the first
+    /// request does not pay for them (a 2,400-node graph takes tens of ms to finalize on this backend).
+    bool warm(std::string& err);
+private:
+    // STRATA_VERIFY_STEPPED=1 (opt-in; Arc A-series / DG2): DG2 has no usm_atomic_host_allocations, so a running kernel
+    // does not see the host's flag stores.  Stepped mode records the window as one graph per segment between host serves
+    // and serves each layer group's CPU experts at a queue boundary.  step_hook_ after a group's doorbell publish (a
+    // serve point), step_hook2_ after its VRAM expert groups (a split point).
+    std::function<bool(int64_t, int)> step_hook_;
+    std::function<bool(int64_t, int)> step_hook2_;
+    std::vector<cudaGraphExec_t> seg_[9];
+    std::vector<std::pair<int64_t, int>> seg_at_[9];   ///< the (layer, group) after segment i; the last has none
+    std::vector<char> seg_kind_[9];                    ///< 1: a serve point, 0: a split point
+    bool capture_segments(int T, std::string& err);
+    float* dbgR_ = nullptr;   ///< STRATA_VERIFY_DEBUG: R (token 0) after every layer, n_layers x n_embd
+    float* dbgM_ = nullptr;   ///< STRATA_VERIFY_DEBUG: mixed_ (token 0) after every layer
+#endif
     /// The one-token self-commit for a window of T tokens: the window advances its own state (see verify.cpp).
     bool window_self_commits(int T) const;
     // #649: STRATA_VERIFY_TRACE=1 - a host event ring (trace_ev) and GPU breadcrumbs: the profiler's stamp points,
@@ -754,8 +786,13 @@ private:
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[8] = {};
     int64_t n_vocab_ = 0;
+#if defined(STRATA_GPU_SYCL)
+    cudaStream_t cs_ = &dpct::get_in_order_queue();   // never null on SYCL: the SYCL-written paths use cs_-> directly
+    cudaStream_t sh_cs_ = &dpct::get_in_order_queue();
+#else
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
+#endif
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
     cudaEvent_t ev_q8_ = nullptr;   // STRATA_VERIFY_QDEDUP with the forked shared stream: cs's q8_1 of the MoE input, waited on by sh_cs_
     // STRATA_PCIE_EARLY (pcie mode 2, the missed experts fetched by a copy kernel): the fetch runs on pf_cs_, forked from cs once the
@@ -864,16 +901,9 @@ private:
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr, *y_dummy_ = nullptr;
-    // STRATA_GDN_LOOP scratch (zero-sized when the loop is off): the looped passes 1..K-1 of a GDN layer
-    float *loop_f_ = nullptr, *loop_xm_ = nullptr, *loop_lo_ = nullptr, *loop_rs_ = nullptr, *loop_inj_ = nullptr;
-    float* loop_f0_ = nullptr;   // STRATA_GDN_LOOP_NORM: pass 0's F_0 (the norm target); zero-sized otherwise
-    float *loop_R_ = nullptr, *loop_R2_ = nullptr, *loop_qkv_ = nullptr, *loop_h_ = nullptr, *loop_gate_ = nullptr;
-    float *loop_beta_ = nullptr, *loop_z_ = nullptr, *loop_y_ = nullptr;
     // STRATA_DRAFT_TRACE (measurement only; zero-sized when off): the window's residual after each traced layer, [layer][max_t][hc * n_embd]
     float* dtr_ = nullptr;
     void draft_trace_write(int T, const int32_t* tokens, int64_t pos0, const int32_t* out);
-    float *loop_st_ = nullptr;   // one GDN layer's state + conv history before a one-token window's pass 0 (the looped passes
-                                 // read it; pass 0 self-commits); one buffer: the looped layers are recorded one after another
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer

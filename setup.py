@@ -2359,12 +2359,29 @@ def unsloth_default_env(family: str, model: str, hip: bool, in_budget: bool) -> 
     return env
 
 
-def hotrod_default_env(family: str, model: str, hip: bool) -> dict:
+# Hot Rod: the learned expert profile keeps all its history (a half-life so long that nothing fades) and starts it from the
+# profile already there, counted as 20,000 tokens.  28 Nov 2026, Qwen3.8-Flash-Next UD-Q4_K_XL, RTX 3060, two alternated
+# rounds: +9% decode returning to the same work after a restart, +12% on unrelated topics, six checked answers all right.
+# A value the person changed stays through a setup run (carry_over); STRATA_PROFILE_HALFLIFE=0 gives the old profile rule.
+# STRATA_PROFILE_RECORD=served counts the experts computed.  "wanted" (the router's own picks, before stand-ins) stays
+# available: same test bed +0.6-2.7% decode, within the run-to-run spread, and one of six checked answers looped with it
+# (one sample, not repeated), so it is not the default.
+PROFILE_HISTORY_SETTINGS = {"STRATA_PROFILE_HALFLIFE": "1000000000000", "STRATA_PROFILE_SEED": "20000",
+                            "STRATA_PROFILE_RECORD": "served"}
+
+
+def profile_history_env(family: str) -> dict:
+    """The run-config "env" for the Qwen3.8-Flash-Next engine's learned profile (any of its quantizations)."""
+    return dict(PROFILE_HISTORY_SETTINGS) if family in ("qwen", "unsloth") else {}
+
+
+def hotrod_default_env(family: str, model: str, intel: bool) -> dict:
     """Hot Rod: the run-config "env" this fork's measured setup ran with (Qwen3.8-Flash-Next IQ3_S on an RTX 3060, README):
     stand-ins for ranks 2-9 (an unlimited margin: a pick not on the card gets the best resident expert; ranks 0-1 stay
     exact), the quality-swap counting of the experts stand-ins replaced (SWAP2), and the elastic K/V starting at 4096
-    tokens.  Written for the CUDA IQ3_S config only; any other model's config is left as upstream writes it."""
-    if family != "qwen" or model != "IQ3_S" or hip:
+    tokens.  Written for the IQ3_S config on NVIDIA and AMD (measured on NVIDIA only); an Intel card's config and any
+    other model's is left as upstream writes it."""
+    if family != "qwen" or model != "IQ3_S" or intel:
         return {}
     # 20 Oct night: the rank 0-1 stand-in rule (STRATA_ROUTE_RAM_FLOOR) is not written: r01any leaked <|im_start|>user at 94K
     # tokens, and with rank 1 only a pi harness session gave broken answers on a cold card.  Ranks 0-1 stay exact.  Its keys stay
@@ -4695,6 +4712,11 @@ def carry_over(old: dict, cfg: dict) -> list[str]:
     if env:
         cfg["env"] = {**(cfg.get("env") or {}), **env}
         kept += [f"env {k}" for k in env]
+    if isinstance(old.get("env"), dict):      # the person's profile-history values win over setup's
+        for k in PROFILE_HISTORY_SETTINGS:
+            if k in old["env"] and k in (cfg.get("env") or {}):
+                cfg["env"][k] = old["env"][k]
+                kept.append(f"env {k}")
     ov, nv = old.get("vision"), cfg.get("vision")
     if isinstance(ov, dict) and isinstance(nv, dict):
         for k, v in ov.items():
@@ -7191,7 +7213,10 @@ def main() -> int:
         cfg["env"] = uenv
     if la_model is not None:                           # --expert-predictor
         cfg.setdefault("env", {})["STRATA_LA_MODEL"] = str(la_model)
-    if (henv := hotrod_default_env(family, model, hip)):
+    # an Intel card comes through the AMD path too (sycl/setup_intel.py): its arch is its driver's name, an AMD one "gfx..."
+    if not (hip and not str(gpu.get("arch") or "").startswith("gfx")) and (penv := profile_history_env(family)):
+        cfg["env"] = {**(cfg.get("env") or {}), **penv}
+    if (henv := hotrod_default_env(family, model, hip and not str(gpu.get("arch") or "").startswith("gfx"))):
         cfg["env"] = {**(cfg.get("env") or {}), **henv}
         # no --pcie-frac: any --pcie-frac (0 included) turns STRATA_PCIE_BALANCE off, and the balance sets each layer's PCIe share from
         # measured costs. On the RTX 3060 PC (8 Nov, against --pcie-frac 0): 34.3 vs 31.5 tok/s at 60-120K prompts, 32.9 vs 32.2 at

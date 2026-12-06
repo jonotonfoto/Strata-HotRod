@@ -31,6 +31,15 @@ struct MaskEvs {
 // This experiment is off by default and does not modify the legacy router.
 void native_router_set_enabled(bool enabled);
 bool native_router_enabled();
+/// The expert counts the fused top-10 router serves: 512 everywhere; the SYCL kernel serves 256 as well (the
+/// 35B-class models), the CUDA one was not extended.
+constexpr bool fused_router_experts(int64_t n_expert) {
+#if defined(STRATA_GPU_SYCL)
+    return n_expert == 512 || n_expert == 256;
+#else
+    return n_expert == 512;
+#endif
+}
 
 // Pinned CUDA topk-moe contract for ONE token, 512 experts, top 10, softmax,
 // no selection bias, lower normalization clamp 2^-14, and scale 1.
@@ -41,6 +50,10 @@ bool native_router_enabled();
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream);
 /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
+#if defined(STRATA_GPU_SYCL)
+/// SYCL engine: the same for 256 experts as well as 512; logits [n, n_expert].
+void native_router_top10_multi_ne(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, void* stream);
+#endif
 /// STRATA_ROUTER_FUSED=1 (opt-in, read once): the router GEMV (`x` [n_tok][n_in] with row stride ldx, `w` the bf16 [512][n_in]) and the
 /// 512 x 10 top-10 in ONE launch.  Writes the logits [n_tok][512] (bit-identical to bf16_gemv_fp32_mmvf_multi), ids and weights (as
 /// native_router_top10_multi).  Needs native_router_fused_init() before any graph capture; `supported` is false until then.
@@ -311,6 +324,9 @@ void route_repl_drain(float* usage2, size_t n);
 void route_rows_alloc(int64_t n_layers);
 int32_t* route_rows_layer(int64_t layer);   ///< nullptr when not allocated
 bool route_rows_active();
+void route_rows_set_counting();   ///< STRATA_COUNT_KEPT: the record feeds the swap round
+bool route_rows_counting();
+bool route_rows_read(int32_t* out, int64_t n_layers);   ///< [layers][8 rows][10] of the last window (STRATA_PICK_TRACE)
 void route_rows_apply(int kept, float* usage, int64_t n_layers, int64_t n_expert);
 /// STRATA_ROUTE_RAM_FLOOR=1 (opt-in, read once): a non-resident rank 1 pick (rank 0 too with STRATA_ROUTE_RAM_FLOOR_RANK0=1) may
 /// take a stand-in within STRATA_ROUTE_RAM_FLOOR_MARGIN logits (`cheap`, below, marks the RAM tier).  Measured 20 Oct (210 MMLU-Pro
@@ -329,8 +345,13 @@ const uint8_t* route_cheap_layer(int64_t layer, int64_t n_expert);  ///< the lay
 /// cannot tell the swap round which expert to bring in). Allocated once (outside graph capture), n_layers * n_expert floats.
 void route_want_alloc(size_t n);
 float* route_want_layer(int64_t layer, int64_t n_expert);   ///< nullptr when not allocated
-bool route_want_active();
-/// Adds the counts since the last call to the host `usage` table (n_layers * n_expert) and clears them.
+bool route_want_active();                                   ///< the counts feed the swap round
+/// Whether the counts feed the swap round (default).  false: they are counted only for route_want_record.
+void route_want_swaps(bool on);
+/// STRATA_PROFILE_RECORD=wanted: every drain also adds the counts to `dst` (at least the allocated size; nullptr: off).
+void route_want_record(double* dst, size_t n);
+/// Adds the counts since the last call to the host `usage` table (n_layers * n_expert; only when they feed the swap
+/// round) and to the recording table, and clears them.
 void route_want_drain(float* usage, size_t n);
 /// STRATA_TRACE_ADAPT: cumulative counters of the decode rows' router picks (16 uint64): [0..9] picks of rank r that were not
 /// resident, [10] router weight on them (x1e6), [11] rows, [12] rows with the top-1 not resident, [13] rows with a

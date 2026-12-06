@@ -66,7 +66,7 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
@@ -223,15 +223,67 @@ def focused_recovery_prompt(tok, ids, generated):
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
 KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet: ping at least this often
+# A client that stops reading (or sending) for this long is dropped (Strata-HotRod, 25 Oct: a client that stopped reading held
+# the one turn for 16 minutes - the engine had finished in 45 s, the server sat in a socket write - and every request queued
+# behind it).  A write that cannot finish raises TimeoutError, an OSError: the stream's write handler cancels the request and
+# frees the turn.  A healthy stream writes far more often (tokens, keep-alives every KEEPALIVE_S).
+CLIENT_TIMEOUT_S = runconfig.CLIENT_TIMEOUT_S   # the config's "client_timeout_s" sets it (raise it for a remote client whose link stalls for longer)
+CLIENT_DEAD_S = runconfig.CLIENT_DEAD_S         # the config's "client_dead_s": a client whose machine answers nothing this long is gone (DeadPeer)
+# Anthropic clients add /v1/messages to their base URL themselves. A base URL that already ends in /v1 (copied from an OpenAI-style
+# setup) makes them post /v1/v1/messages; these two paths mean the same as the real ones. Nothing else is aliased.
+V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_tokens": "/v1/messages/count_tokens"}
 CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
-# A client that stops reading (or sending) for this long is dropped (25 Oct: a client that stopped reading held the one
-# turn for 16 minutes - the engine had finished in 45 s, the server sat in a socket write - and every request queued
-# behind it).  A write that cannot finish raises TimeoutError, an OSError: the stream's write handler cancels the
-# request and frees the turn.  A healthy stream writes far more often (tokens, keep-alives every KEEPALIVE_S).
-CLIENT_TIMEOUT_S = 600.0   # the config's "client_timeout_s" sets it (7 Nov: 60 s dropped a remote client's answer on a 1-minute stall)
 # The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
 # token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
 RATE_WINDOW_S = 2.0
+# ---- STRATA_ROLLBACK as the Monitor sees it.  The engine holds the newest tokens back (they may be rewound), so the server hears of them first
+# from `RB T <produced> <held>` lines and of a rewind from `RB R <dropped> <produced_after> <rewinds>`.
+RB_MARK_S = 2.0          # how long a rewind shows as the rewind itself (the telemetry samples once a second)
+RB_RATE_WINDOW_S = 6.0   # the engine's production speed is read over this long
+
+
+def rb_apply(rb, line, now):
+    """The state after one `RB ...` line (rb is None before the first one).  Unreadable lines change nothing."""
+    f = line.split()
+    if len(f) < 2 or f[0] != "RB":
+        return rb
+    if rb is None:
+        rb = {"produced": 0, "held": 0, "steps": 0, "rewinds": 0, "discarded": 0, "target": 0, "rewound_at": None,
+              "samples": collections.deque(maxlen=128)}
+    try:
+        if f[1] == "T" and len(f) >= 4:
+            rb["produced"], rb["held"] = int(f[2]), int(f[3])
+            rb["steps"] += 1                                   # every token the engine decodes, redone ones included
+            rb["samples"].append((now, rb["steps"]))
+        elif f[1] == "R" and len(f) >= 5:
+            dropped, after, n = int(f[2]), int(f[3]), int(f[4])
+            rb["target"] = max(rb["target"], after + dropped)  # the request is caught up again when it is back here
+            rb["produced"], rb["rewinds"], rb["discarded"] = after, n, rb["discarded"] + dropped
+            rb["rewound_at"] = now
+    except ValueError:
+        pass
+    return rb
+
+
+def rb_rate(rb, now):
+    """The engine's own decode speed (tokens it decoded per second, redone ones included), or None without two readings in the window."""
+    if not rb:
+        return None
+    recent = [(t, n) for t, n in rb["samples"] if now - t <= RB_RATE_WINDOW_S]
+    if len(recent) < 2 or recent[-1][0] - recent[0][0] < 0.5:
+        return 0.0 if recent else None
+    return max(0.0, (recent[-1][1] - recent[0][1]) / (recent[-1][0] - recent[0][0]))
+
+
+def rb_state(rb, now):
+    """0 nothing special, 1 redoing the tokens a rewind discarded, 2 the rewind itself (for RB_MARK_S)."""
+    if not rb:
+        return 0
+    if rb["rewound_at"] is not None and now - rb["rewound_at"] < RB_MARK_S:
+        return 2
+    return 1 if rb["produced"] < rb["target"] else 0
+
+
 RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean so far, with the span floored here
 # #481: a running request whose engine prints nothing (no T, PP or any other line) for this long has lost step with the
 # server (the engine's main thread waits, untimed, for its next command): the engine is ended and the request fails;
@@ -381,6 +433,10 @@ class SessionRefused(ValueError):
 class EngineStuck(RuntimeError):
     """The engine process did not end after QUIT, terminate and kill: the server keeps it (and says so) rather than
     reporting its GPU and RAM as given back."""
+
+
+class ReloadFailed(RuntimeError):
+    """POST /reload: the engine did not start with the saved run config (the earlier settings were put back)."""
 
 
 class GpuBusy(RuntimeError):
@@ -801,6 +857,42 @@ class StrataEngine:
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
+
+    _pp_latest = None    # (tokens read, the engine's ms since the prompt started): the furthest report of this request
+    _pp_anchor = None    # the report the last sample ended at
+    _pp_value = None     # the last sample's tok/s
+    _pp_total = 0        # the prompt length of the read being measured
+
+    def _pp_reset(self):
+        self._pp_latest = self._pp_anchor = self._pp_value = None
+        self._pp_total = 0
+
+    def _pp_rate(self, done, ms, total=0):
+        """One progress report.  One that does not go further is not new work (the layer-major tail re-sends earlier chunk positions);
+        the last tokens of a prompt come with the end work (checkpoint, first token), so they are no reading interval.
+        A report whose clock is BEHIND the furthest one, or of another prompt's length, is a new read: the old one's
+        reports must not be its anchor (they gave a stale speed for seconds, then a spike across the gap)."""
+        if self._pp_latest is not None and (ms < self._pp_latest[1] or (total and self._pp_total and total != self._pp_total)):
+            self._pp_reset()
+        if total:
+            self._pp_total = total
+        if self._pp_latest is not None and (done <= self._pp_latest[0] or ms <= self._pp_latest[1]):
+            return
+        if total and done >= total - 16 and self._pp_latest is not None:
+            return
+        self._pp_latest = (done, ms)
+
+    def pp_sample(self):
+        """Called once a second: the tokens read since the previous sample over the engine time between those two reports (None: not known yet)."""
+        latest, anchor = self._pp_latest, self._pp_anchor
+        if latest is None:
+            return None
+        if anchor is None:
+            self._pp_anchor = latest
+        elif latest[0] > anchor[0] and latest[1] > anchor[1]:
+            self._pp_value, self._pp_anchor = 1000.0 * (latest[0] - anchor[0]) / (latest[1] - anchor[1]), latest
+        return self._pp_value
+
     @property
     def last(self):
         if self.batch:
@@ -832,6 +924,7 @@ class StrataEngine:
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
+        self.rb = None                   # STRATA_ROLLBACK progress (RB lines) of the running request, else None
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
         self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
         self.silent_note = None
@@ -1336,6 +1429,7 @@ class StrataEngine:
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                     self.progress = (int(f[1]), int(f[2]))
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                    self._pp_rate(int(f[1]), self.progress_ms, int(f[2]))
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                 if not stopped and cancel.is_set():
                     # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
@@ -1668,6 +1762,8 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self._pp_reset()
+        self.rb = None
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
         out: list[int] = []
@@ -2092,6 +2188,8 @@ class StrataEngine:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
+        self._pp_reset()
+        self.rb = None
         self.prefill_tok_s_mean = None
         # the tokens the engine emitted after the consumer stopped reading (drained after STOP): a pass that is continued
         # (the thinking budget's wrap-up) takes them, so its next prompt is exactly what the engine holds and is reused
@@ -2155,6 +2253,7 @@ class StrataEngine:
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
                         self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
+                        self._pp_rate(int(f[1]), self.progress_ms, int(f[2]))
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
@@ -2162,6 +2261,11 @@ class StrataEngine:
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
+                    yield None
+                elif line.startswith("RB "):              # STRATA_ROLLBACK: a produced (maybe held) token, or a rewind: the Monitor's view
+                    self.rb = rb_apply(self.rb, line, time.monotonic())
+                    if cancel.is_set():
+                        return
                     yield None
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
@@ -2446,6 +2550,8 @@ class StrataEngine:
                 self.ended = True
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
+                self._pp_reset()
+                self.rb = None
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -2811,9 +2917,63 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     return ["--tail-role-token", str(role[0])]
 
 
+class DeadPeer:
+    """A client that vanished without closing (its IP changed, its link dropped) against one that is only slow.  A slow
+    client's machine still acknowledges (a full receive window leaves nothing unacknowledged); a vanished one leaves data
+    unacknowledged and sends nothing back.  True once both have lasted `dead_s` seconds."""
+
+    def __init__(self, dead_s: float):
+        self.dead_s, self.since = dead_s, None
+
+    def update(self, now: float, unacked: int, quiet_s: float) -> bool:
+        if unacked <= 0:
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = now
+        # both: a connection idle for long has an old last ACK the moment new data is sent
+        return now - self.since >= self.dead_s and quiet_s >= self.dead_s
+
+
+def tcp_unacked(sock) -> tuple[int, float] | None:
+    """(segments sent and not acknowledged, seconds since the last ACK) from Linux's TCP_INFO; None elsewhere."""
+    if not sys.platform.startswith("linux") or not hasattr(socket, "TCP_INFO"):
+        return None
+    try:
+        b = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        if len(b) < 60:
+            return None
+        return struct.unpack_from("I", b, 24)[0], struct.unpack_from("I", b, 56)[0] / 1000.0
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def keep_alive(sock, dead_s: float) -> None:
+    """TCP keep-alive for the quiet stretches (a whole answer being made, a long prompt read): a vanished client then
+    errors the socket after about `dead_s`.  Best effort: a platform without an option keeps its default."""
+    step = max(1, int(dead_s / 6))
+    for level, name, value in ((socket.SOL_SOCKET, "SO_KEEPALIVE", 1), (socket.IPPROTO_TCP, "TCP_KEEPIDLE", step * 3),
+                               (socket.IPPROTO_TCP, "TCP_KEEPINTVL", step), (socket.IPPROTO_TCP, "TCP_KEEPCNT", 3)):
+        try:
+            sock.setsockopt(level, getattr(socket, name), value)
+        except (OSError, AttributeError):
+            pass
+
+
+def client_dead_s(cfg: dict) -> float:
+    """The config's "client_dead_s": seconds of silence from a client's machine before its request is cancelled (default
+    CLIENT_DEAD_S, 60; 0: off).  ValueError for anything but a number >= 0."""
+    v = cfg.get("client_dead_s")
+    if v is None:
+        return CLIENT_DEAD_S
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise ValueError(f'"client_dead_s" must be a number of seconds >= 0, not {v!r}')
+    return float(v)
+
+
 def client_timeout_s(cfg: dict) -> float:
     """The config's "client_timeout_s": seconds a client may stop reading (or sending) before it is dropped (default CLIENT_TIMEOUT_S,
-    600).  ValueError for anything but a number > 0."""
+    60).  ValueError for anything but a number > 0."""
     v = cfg.get("client_timeout_s")
     if v is None:
         return CLIENT_TIMEOUT_S
@@ -2905,7 +3065,52 @@ def engine_args(cfg: dict) -> list[str]:
     return learned_profile_args(cfg, args)
 
 
-PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
+def reload_state_of(path) -> dict | None:
+    """runconfig.reload_state of the file (None: it cannot be read, and then no reload is asked for)."""
+    try:
+        return runconfig.reload_state(runconfig.load(path))
+    except (OSError, ValueError):
+        return None
+
+
+def engine_spawn_from_config(path, *, tok, overrides: dict | None = None) -> dict:
+    """The engine's start (POST /reload): the run config file read again and built the way main() builds it at start, the
+    same steps in the same order, with the --gpu the server was started with (`overrides`).  Returns
+    {"spawn", "silence_s", "requested", "dead_s", "timeout_s"}; ValueError for a file that cannot start the engine (the
+    caller changes nothing then).  Replicas are started with the server, so they are refused here."""
+    overrides = overrides or {}
+    from serve import replicas as rp
+    if overrides.get("multi"):
+        raise ValueError("replicas were started from the command line: restart Strata to change them")
+    try:
+        cfg = read_config(path)
+    except OSError as e:
+        raise ValueError(f"the run config cannot be read: {e}") from e
+    except SystemExit as e:                              # read_config says what is wrong with the JSON
+        raise ValueError(str(e).replace("[strata] ", "")) from None
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{Path(path).name} is not a JSON object")
+    split_joined_args(cfg)
+    lift_reasoning_effort_arg(cfg)
+    if overrides.get("gpu") is not None:                 # --gpu, as at the start
+        cfg["gpu"] = overrides["gpu"]
+    try:
+        if rp.gpu_groups(cfg):
+            raise ValueError("replicas are set in this run config: restart Strata to change them")
+    except rp.ReplicaConfigError as e:
+        raise ValueError(str(e)) from e
+    env = child_env(cfg)
+    exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
+    silence, dead_s, timeout_s = engine_silence_s(cfg), client_dead_s(cfg), client_timeout_s(cfg)
+    effort_end = effort_end_args(cfg, exe, tok)
+    args = engine_args(cfg) + (effort_end or [])
+    requested = cfg.get("parallel")
+    per_engine = requested if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0 else 1
+    return {"spawn": (exe, args, cfg.get("cwd"), cfg.get("log"), env, False, None), "silence_s": silence,
+            "requested": per_engine, "dead_s": dead_s, "timeout_s": timeout_s}
+
+
+PARALLEL_MAX = runconfig.PARALLEL_MAX   # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
 
 
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
@@ -4161,6 +4366,40 @@ class Service:
         except Exception as e:                      # never worth a failed start
             print(f"[strata] layer table refresh not started: {e}", flush=True)
 
+    def reload_engine(self, build) -> str:
+        """POST /reload: the engine starts again with the saved run config.  build() -> engine_spawn_from_config's dict (a ValueError
+        from it changes nothing).  "busy" while a request runs or waits; "unsupported" for an engine that cannot restart.  A start
+        that fails puts the earlier command back (the next request starts that one) and raises ReloadFailed; the server stays up.
+        An unloaded model stays unloaded: the new settings are kept for the next start."""
+        global CLIENT_DEAD_S, CLIENT_TIMEOUT_S
+        if not hasattr(self.engine, "restart"):
+            return "unsupported"
+        if not self.fifo.acquire(blocking=False):
+            return "busy"
+        try:
+            with self.status_lock:
+                if self.status.get("busy") or self.status.get("queued"):
+                    return "busy"
+            applied = reload_state_of(self.config_path)    # what this reload reads: a change saved during it still counts
+            new = build()
+            old = (self.engine.spawn, self.engine.silence_s)
+            self.engine.spawn = new["spawn"]
+            self.engine.silence_s = new["silence_s"]
+            if not getattr(self.engine, "unloaded", False):
+                try:
+                    self.engine.restart()
+                except Exception as e:  # noqa: BLE001 - whatever the engine said: the earlier settings come back
+                    self.engine.spawn, self.engine.silence_s = old
+                    raise ReloadFailed(str(e) or type(e).__name__) from e
+            self.requested_slots = new["requested"]
+            CLIENT_DEAD_S, CLIENT_TIMEOUT_S = new["dead_s"], new["timeout_s"]
+            self.reload_applied = applied
+            print("[strata] the engine reloaded with the saved run config"
+                  + (" (it is unloaded: the next request starts it)" if getattr(self.engine, "unloaded", False) else ""), flush=True)
+            return "reloaded"
+        finally:
+            self.fifo.release()
+
     def start_idle_unload(self):
         if not self.idle_unload_s or not hasattr(self.engine, "unload"):
             return
@@ -4220,7 +4459,7 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
-                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean()},
+                                                    "prefill_tok_s_mean": self._prefill_tok_s_mean(), "prefill_tok_s_now": self._prefill_tok_s_now(), "rb": self._rb_state()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
@@ -4229,9 +4468,24 @@ class Service:
                 # slow card keeps the GPU at work while the host thread sleeps)
                 self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
 
+    def _rb_active(self):
+        """STRATA_ROLLBACK: the running request has produced tokens the hold-back has not sent yet (so it is decoding, not reading)."""
+        rb = getattr(self.engine, "rb", None)
+        with self.status_lock:
+            busy = bool(self.status.get("busy"))
+        return bool(busy and rb and rb["produced"] > 0)
+
+    def _rb_state(self):
+        """The telemetry's `rb` series: 0, 1 redoing, 2 the rewind itself."""
+        return rb_state(getattr(self.engine, "rb", None), time.monotonic()) if self._rb_active() else 0
+
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds.  Returns 0.0 while nothing is generating.  With parallel requests:
         the sum of theirs."""
+        if self._rb_active():                                  # rollback on: the engine's own production speed (the held output arrives in bursts)
+            r = rb_rate(getattr(self.engine, "rb", None), time.monotonic())
+            if r is not None:
+                return r
         with self.status_lock:
             many = [(dict(st), list(rt)) for st, rt in self.live_reqs.values()]
         if many:
@@ -4259,10 +4513,21 @@ class Service:
         return sum(s["generated"] / max(1e-6, time.time() - s["first_token"]) for s in many
                    if s.get("busy") and s.get("first_token"))
 
+    def _prefill_tok_s_now(self):
+        """The read speed between the last two progress reports that advanced (a pause shows as a pause, not as a slow climb back)."""
+        with self.status_lock:
+            reading = self.status.get("busy") and self.status.get("first_token") is None
+        if reading and self._rb_active():
+            reading = False                                  # rollback: the first tokens exist, they are only held back
+        sample = getattr(self.engine, "pp_sample", None)
+        return (sample() or 0.0) if reading and sample else 0.0
+
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
             reading = self.status.get("busy") and self.status.get("first_token") is None
+        if reading and self._rb_active():
+            reading = False                                  # rollback: the first tokens exist, they are only held back
         return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
 
     def _supersede(self, ids):
@@ -4380,7 +4645,8 @@ class Service:
             totals = dict(self.totals)
         now = time.time()
         progress = getattr(self.engine, "progress", None)
-        if s.get("busy") and s.get("first_token") is None:
+        rb_now = self._rb_active()
+        if s.get("busy") and s.get("first_token") is None and not rb_now:
             state = "reading"
         elif s.get("busy"):
             state = "generating"
@@ -4397,6 +4663,10 @@ class Service:
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
+        if rb_now:                                       # rollback: what the engine has decoded, the rewinds so far, the state
+            rb = self.engine.rb
+            live["generated"] = rb["produced"]
+            live["rollback"] = {"state": self._rb_state(), "rewinds": rb["rewinds"], "discarded": rb["discarded"], "held": rb["held"]}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -6105,6 +6375,10 @@ def make_handler(svc: Service):
             request is HTTP/1.0 and fully read here, so no later bytes are expected - data is not a hang-up."""
             done = self.watch_done = threading.Event()
             sock = self.connection
+            dead_s = CLIENT_DEAD_S
+            peer = DeadPeer(dead_s) if dead_s > 0 else None
+            if peer is not None:
+                keep_alive(sock, dead_s)
 
             def watch():
                 while not done.wait(0.5) and not cancel.is_set():
@@ -6115,7 +6389,16 @@ def make_handler(svc: Service):
                         gone = True
                     except (OSError, ValueError):            # the socket was closed here: the request has ended
                         return
-                    if gone:
+                    info = tcp_unacked(sock) if peer is not None and not gone else None
+                    if info is not None and peer.update(time.monotonic(), *info):
+                        gone = True
+                        print(f"[strata] a client's machine has answered nothing for {dead_s:.0f} s (its address "
+                              f"changed or its link dropped): the request is cancelled", flush=True)
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)  # wakes a write blocked on it, which holds the turn
+                        except OSError:
+                            pass
+                    if gone and not done.is_set():
                         self._note(outcome="disconnected")
                         cancel.set()
                         return
@@ -6379,10 +6662,13 @@ def make_handler(svc: Service):
             if path == "/config":
                 self._config_post()
                 return
-            if path in ("/unload", "/load") and not self._control_body():
+            if path in ("/unload", "/load", "/reload") and not self._control_body():
                 return
             # JSON from Strata's own page only, as /settings: else a plain form POST from any site unloads the model
-            if path in ("/unload", "/load") and not self._own_page("the model can be loaded or unloaded"):
+            if path in ("/unload", "/load", "/reload") and not self._own_page("the model can be loaded, unloaded or reloaded"):
+                return
+            if path == "/reload":                            # the Reload button: the engine starts with the saved run config
+                self._reload()
                 return
             # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
@@ -6669,7 +6955,11 @@ def make_handler(svc: Service):
             except (OSError, ValueError) as e:
                 self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be read: {e}"}})
                 return
-            self._json(200, runconfig.view(cfg, svc.config_path))
+            self._json(200, {**runconfig.view(cfg, svc.config_path), "reload_needed": self._reload_needed(cfg)})
+
+        def _reload_needed(self, cfg) -> bool:
+            applied = getattr(svc, "reload_applied", None)
+            return applied is not None and runconfig.reload_state(cfg) != applied
 
         def _config_post(self):
             """#564: change a few documented keys of the run config - JSON from Strata's own page only, as
@@ -6696,7 +6986,38 @@ def make_handler(svc: Service):
             if changed:
                 print(f"[strata] the Settings view changed {', '.join(changed)} in {Path(svc.config_path).name} "
                       f"(the earlier file: {bak.name}); used from the next start", flush=True)
-            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed})
+            self._json(200, {**runconfig.view(new, svc.config_path), "changed": changed,
+                             "reload_needed": self._reload_needed(new)})
+
+        def _reload(self):
+            """POST /reload (the About page's Reload button): the engine starts again with the saved run config.  409 while a
+            request runs or waits; a file that cannot start the engine is 400 (nothing changed); an engine that does not start
+            with it is 500 and the earlier settings are put back, so the server stays up and the settings can be set back."""
+            if not svc.config_path:
+                self._json(404, {"error": {"message": "this server was started without a run config"}})
+                return
+            try:
+                r = svc.reload_engine(lambda: engine_spawn_from_config(svc.config_path, tok=svc.tok, overrides=svc.reload_overrides))
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except EngineStuck as e:
+                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                return
+            except ReloadFailed as e:
+                self._json(500, {"error": {"type": "server_error", "message":
+                                           f"the engine did not start with the saved settings ({e}); the earlier settings "
+                                           "are back, and the model starts with them on the next request"}})
+                return
+            if r == "busy":
+                self._json(409, {"error": {"type": "server_busy", "message": "a request is running or waiting: reload when "
+                                                                             "it is done"}})
+                return
+            if r == "unsupported":
+                self._json(404, {"error": {"message": "this engine cannot be restarted from the page"}})
+                return
+            self._json(200, {"status": r})
+
         def _foreign_origin(self) -> bool:
             """A web page of another origin sent this.  The Origin must be this server's own address (host and port),
             or an origin the config trusts (trusted_origins: the web app behind a reverse proxy or tunnel); no Origin
@@ -7080,8 +7401,9 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
+            callable_tools, _deferred = anthropic_tools(req)   # #4663: the deferred tools are callable, though unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
-                tools = None
+                tools = callable_tools = None
             force = forced_call(req.get("tool_choice"), tools)        # "any" / {"type": "tool", "name": N}
             max_new = output_limit(req.get("max_tokens") or 0)         # 0/-1: the rest of the context
             if warm:
@@ -7098,7 +7420,7 @@ def make_handler(svc: Service):
                     svc.warm_pin_into(req, messages, tools, kw, ids, force)
                 return self._json(200, svc.warm(ids, thinking, tools, req, cancel, force=force))
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
-            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force)
+            events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
@@ -7872,6 +8194,7 @@ def main() -> int:
         exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
             silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
+            globals()["CLIENT_DEAD_S"] = client_dead_s(cfg)
             globals()["CLIENT_TIMEOUT_S"] = client_timeout_s(cfg)   # (read by make_handler when the server starts)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
@@ -8063,6 +8386,10 @@ def main() -> int:
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
+        svc.reload_applied = reload_state_of(a.config)
+        # POST /reload builds the engine's start again from the file: the command-line options given at the start count again
+        svc.reload_overrides = {"multi": a.replicas is not None,
+                                "gpu": (int(a.gpu) if a.gpu.strip().isdigit() else a.gpu) if a.gpu is not None else None}
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:

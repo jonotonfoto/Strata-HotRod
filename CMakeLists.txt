@@ -318,6 +318,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
+  # --lora: the adapter loader refuses what it cannot apply (wrong base model, routed experts, a shape that does not
+  # fit, a rank above 64, a NaN) and the float reference of the low-rank apply holds (synthetic GGUF files)
+  add_executable(lora_adapter_test src/artifact/lora_adapter_test.cpp)
+  target_link_libraries(lora_adapter_test PRIVATE strata_artifact)
+  add_test(NAME lora_adapter_test COMMAND lora_adapter_test)
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
@@ -334,6 +339,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)
   add_test(NAME share_rules_test COMMAND share_rules_test)
+
+  # the learned prompt chunk's settle rule, probe and whole-or-nothing file read (generate.cpp ChunkLearn): header-only, no GPU
+  add_executable(chunk_learn_test tests/prefill/chunk_learn_test.cpp)
+  target_include_directories(chunk_learn_test PRIVATE include)
+  add_test(NAME chunk_learn_test COMMAND chunk_learn_test)
 
   # PR #5108 (upstream f225844d1): the MMQ row table's over-read margin follows the backend tile bound; every fixup read stays inside (header-only, no GPU)
   add_executable(mmq_ids_margin_test tests/prefill/mmq_ids_margin_test.cpp)
@@ -1713,6 +1723,9 @@ if(STRATA_NATIVE_EXPERTS)
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
                 src/prefill/mmq_nvfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_mmq}/quantize.cu)
+    if(STRATA_HIP_GFX906)   # moe_fused_iq.cu's HIP path calls moe_f16_kq.cu (gfx11 device code, stubs elsewhere)
+      target_sources(strata_mmq PRIVATE src/prefill/moe_f16_kq.cu)
+    endif()
     # q8_0: the drafter's matrices (E-9); STRATA_ORCA_Q4KS_MMQ adds q5_0 (#296, in _strata_mmq_types), and
     # STRATA_MMQ_KQUANTS q4_k q5_k q5_1 q6_k, the experts of Unsloth's UD-Q4/Q5/Q6_K_XL (docs/QUANTS.md; the dispatch
     # follows eddoursul/Strata 7706c1b).  MODEL-UPDATE Phase 1: on CUDA they are a library of their own, strata_kq
@@ -2154,6 +2167,9 @@ if(STRATA_HIP_GFX906)
     file(GLOB _strata_mmq_cu ${_strata_mmq}/*.cu ${_strata_mmq}/template-instances/*.cu)
     list(APPEND _strata_cu ${_strata_mmq_cu})
     target_compile_definitions(strata_mmq PRIVATE GGML_USE_HIP)
+    if(TARGET strata_mmq_w4a4)
+      target_compile_definitions(strata_mmq_w4a4 PRIVATE GGML_USE_HIP)
+    endif()
   endif()
   set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
 endif()

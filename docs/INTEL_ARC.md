@@ -11,6 +11,38 @@ engines are unchanged: the Intel build is a separate CMake target, off by defaul
 
 There is **no ready-made Intel engine** in the release zips. You build it from source on Linux.
 
+## HotRod results from the community
+
+The HotRod author has no Intel hardware and will not be porting or debugging further for it. Pull requests are welcome,
+and so is forking. These results are [TawusGames](https://github.com/TawusGames)'s, from
+[issue #13](https://github.com/sangharshadhyeta/Strata-HotRod/issues/13) (30 November 2026; Arc B580 12 GB, Linux `xe`,
+SYCL JIT build of `3fa0dce5f`), and were not reproduced by us:
+
+- The SYCL link error they reported is fixed, and the JIT build runs.
+- Swift 1.5 Qwen3.8-Flash-Next IQ3_S, drafter on: median 18.0 tok/s on English prose and 23.5 tok/s on code, 8 of 8
+  requests completed (speed only; answers were not scored).
+- **Leave `STRATA_MTP_LA` unset on Intel** (it is off by default). With the drafter look-ahead on, Qwen UD-Q4_K_XL lost
+  the GPU on the first request (`UR_RESULT_ERROR_DEVICE_LOST`) in their controlled trials; the same setup passed with it
+  off. The failing kernel is not yet known.
+- Open: their ahead-of-time (`bmg-g21`) build with oneAPI 2026.1.1 stopped at an inline-assembly error in
+  `gdn_rec_chunked`.
+
+### Arc Pro B50 16 GB (mpisat)
+
+[mpisat](https://github.com/mpisat)'s results from [issue #7](https://github.com/sangharshadhyeta/Strata-HotRod/issues/7)
+(30 November 2026), not reproduced by us. Qwen3.8-Flash-Next IQ3_S; 120,000 uncached prompt tokens, 8,192 generated;
+one replay per row.
+
+| Build | Prompt tok/s | Decode tok/s | Request |
+|---|---:|---:|---:|
+| HotRod before the prompt port (`3fa0dce5f`), speed profile | 477 | 31.8 | 510 s |
+| HotRod with the prompt port (`91ef40b34`), speed profile | 765 | 32.3 | 410 s |
+| Upstream Strata 0.2.23 / SYCL 0.1.69 * | 755 | 31.4 | 420 s |
+| XeStrata `xe0.2.20-1` * | 710 | 37.3 | 389 s |
+
+\* As the tester noted, these two used different runtime and expert-placement settings and were run on different dates;
+only the first two rows are a matched comparison. The port's answers passed their arithmetic and function checks.
+
 ## What has been run, and by whom
 
 | | Hardware | Result | Reported in |

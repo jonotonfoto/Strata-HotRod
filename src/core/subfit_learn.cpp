@@ -667,10 +667,9 @@ bool Learner::save(const std::string& path, uint64_t fp, std::string& err) const
     }
     const bool ok = std::fwrite(o.data(), 1, o.size(), f) == o.size();
     std::fclose(f);
-    // LOCAL WINDOWS FIX: std::rename does not replace an existing file on Windows (only the first save worked)
-    std::error_code rename_ec;
-    if (ok) std::filesystem::rename(tmp, path, rename_ec);
-    if (!ok || rename_ec) {
+    std::error_code ec;   // replaces an existing file on Windows too (std::rename does not; issue #8)
+    if (ok) std::filesystem::rename(tmp, path, ec);
+    if (!ok || ec) {
         err = "subfit learn: cannot finish " + path;
         std::remove(tmp.c_str());
         return false;

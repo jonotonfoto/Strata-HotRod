@@ -5,6 +5,8 @@
 #include "strata/sycl_queue.hpp"
 #include "strata/sycl_doorbell.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/verify_kernels.hpp"
+#include "strata/core/window_wait.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -214,7 +216,7 @@ void embedding_gather(const uint8_t* codes, const float* scales, const float* of
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class embedding_gather_kernel_40b387>>(
+                dpct_kernel_name<class embedding_gather_kernel_afbb3f>>(
                 sycl::nd_range<3>(sycl::range(1, 1, grid_for(n)) *
                                       sycl::range(1, 1, THREADS),
                                   sycl::range(1, 1, THREADS)),
@@ -236,7 +238,7 @@ void gdn_gate(const float* alpha, const float* dt, const float* ssm_a, float* ga
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class gdn_gate_kernel_de22c0>>(
+            ->parallel_for<dpct_kernel_name<class gdn_gate_kernel_fa21c1>>(
                 sycl::nd_range<3>(sycl::range(1, 1, grid_for(n)) *
                                       sycl::range(1, 1, THREADS),
                                   sycl::range(1, 1, THREADS)),
@@ -255,7 +257,7 @@ void scale_inplace(float* x, int64_t n, float s, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class scale_kernel_501571>>(
+            ->parallel_for<dpct_kernel_name<class scale_kernel_9da0bb>>(
                 sycl::nd_range<3>(sycl::range(1, 1, grid_for(n)) *
                                       sycl::range(1, 1, THREADS),
                                   sycl::range(1, 1, THREADS)),
@@ -274,7 +276,7 @@ void add_inplace(float* dst, const float* src, int64_t n, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class add_kernel_95886e>>(
+            ->parallel_for<dpct_kernel_name<class add_kernel_f224b5>>(
                 sycl::nd_range<3>(sycl::range(1, 1, grid_for(n)) *
                                       sycl::range(1, 1, THREADS),
                                   sycl::range(1, 1, THREADS)),
@@ -293,7 +295,7 @@ void f32_to_f16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class to_f16_kernel_ba0968>>(
+            ->parallel_for<dpct_kernel_name<class to_f16_kernel_7828ae>>(
                 sycl::nd_range<3>(sycl::range(1, 1, grid_for(n)) *
                                       sycl::range(1, 1, THREADS),
                                   sycl::range(1, 1, THREADS)),
@@ -312,7 +314,7 @@ void f32_to_bf16_bulk(const float* x, uint16_t* y, int64_t n, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class to_bf16_kernel_7b22d1>>(
+            ->parallel_for<dpct_kernel_name<class to_bf16_kernel_5f37e5>>(
                 sycl::nd_range<3>(sycl::range(1, 1, grid_for(n)) *
                                       sycl::range(1, 1, THREADS),
                                   sycl::range(1, 1, THREADS)),
@@ -334,7 +336,7 @@ void silu_inplace(float* x, int64_t n, void* stream) {
             {sycl::aspect::fp64});
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class silu_kernel_4d1386>>(
+            ->parallel_for<dpct_kernel_name<class silu_kernel_7f270e>>(
                 sycl::nd_range<3>(sycl::range(1, 1, grid_for(n)) *
                                       sycl::range(1, 1, THREADS),
                                   sycl::range(1, 1, THREADS)),
@@ -382,10 +384,15 @@ __dpct_inline__ void doorbell_ring_kernel(uint32_t *seq) {
 #endif
 }
 
+struct DoorbellLoad { uint32_t operator()(const volatile uint32_t* p) const { return strata::sys_load(p); } };
+struct DoorbellStore { void operator()(volatile uint32_t* p, uint32_t v) const { strata::sys_store(p, v); } };
+struct DoorbellPause { void operator()() const { strata_spin_pause(); } };
 __dpct_inline__ void doorbell_wait_kernel(const volatile uint32_t *flag,
-                                          const volatile uint32_t *seq, uint32_t spin_max) {
+                                          const volatile uint32_t *seq, uint32_t spin_max, volatile uint32_t *rec) {
     const uint32_t want = strata::sys_load(seq);
-    for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) != want; ++spin) strata_spin_pause();
+    // a wait that runs out writes the session's record (strata/core/window_wait.hpp): the host then fails the token
+    strata::core::bounded_wait(flag, spin_max, rec, strata::core::kWaitDoorbell, want, DoorbellLoad{}, DoorbellStore{},
+                               DoorbellPause{}, [want](uint32_t v) { return v == want; });
     /*
     DPCT1078: Consider replacing memory_order::acq_rel with
     memory_order::seq_cst for correctness if strong memory order restrictions
@@ -395,6 +402,9 @@ __dpct_inline__ void doorbell_wait_kernel(const volatile uint32_t *flag,
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
+    doorbell_wait(d_flag, d_seq, stream, nullptr);
+}
+void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream, uint32_t* rec) {
     if (d_flag == nullptr || d_seq == nullptr) return;
     const uint32_t spin_max = strata::spin_max(*strata::q_of(stream));
     {
@@ -402,10 +412,10 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class doorbell_wait_kernel_47b360>>(
+            ->parallel_for<dpct_kernel_name<class doorbell_wait_kernel_387b80>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
-                    doorbell_wait_kernel(d_flag, d_seq, spin_max);
+                    doorbell_wait_kernel(d_flag, d_seq, spin_max, rec);
                 });
     }
     check_launch("doorbell_wait");
@@ -500,7 +510,7 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
                 auto width_ct3 = width / 4;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class scatter_rows_kernel_7d83a1>>(
+                    dpct_kernel_name<class scatter_rows_kernel_f75370>>(
                     sycl::nd_range<3>(sycl::range(1, 1, (unsigned)n) *
                                           sycl::range(1, 1, 128),
                                       sycl::range(1, 1, 128)),
@@ -528,7 +538,7 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
                 auto width_ct2 = width / 4;
 
                 cgh.parallel_for<dpct_kernel_name<
-                    class copy_rows_from_mapped_kernel_9530d4>>(
+                    class copy_rows_from_mapped_kernel_fbb41b>>(
                     sycl::nd_range<3>(sycl::range(1, 1, (unsigned)rows) *
                                           sycl::range(1, 1, 128),
                                       sycl::range(1, 1, 128)),
@@ -540,6 +550,20 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
                     });
             });
     }
+}
+void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
+                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
+    if (rows <= 0) return;
+    // SYCL port: not folded into one kernel - the backend's wait (its per-device spin bound), then the rows copy
+    wait_flag_ge(flag, value, stream);
+    copy_rows_from_mapped(dst, src, rows, width, hit_rows, count, stream);
+}
+void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
+                                 int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream, uint32_t* rec,
+                                 uint32_t site) {
+    if (rows <= 0) return;
+    wait_flag_ge(flag, value, stream, rec, site);   // the same wait with the window's wait record
+    copy_rows_from_mapped(dst, src, rows, width, hit_rows, count, stream);
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -555,7 +579,7 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class copy_from_mapped_kernel_82951a>>(
+                dpct_kernel_name<class copy_from_mapped_kernel_fef721>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -666,17 +690,19 @@ __dpct_inline__ void doorbell_publish_kernel(const float *__restrict__ x,
 __dpct_inline__ void doorbell_publish_res_kernel(
     const float *__restrict__ x, const int32_t *__restrict__ ids,
     const int32_t *__restrict__ d_res, int n_expert, int n, int k, float *x_out,
-    int32_t *ids_out, uint32_t *seq, bool full, bool plain, bool pair) {
+    int32_t *ids_out, uint32_t *seq, const float *__restrict__ w, float *w_out, bool full, bool plain, bool pair) {
     // full (STRATA_DOORBELL_CHECK=1): the payload is published whole and the checksum covers x and the ids (this
     // variant publishes no weights). Otherwise d_res/n_expert decide whether x is copied, as before the checksum:
     // when every routed expert is resident the host never reads x, and an uncached copy of it costs the A750 ~10%
     // of decode.
+    // w_out (ours): the routing weights too - STRATA_TAIL_WEIGHT and the live thresholds read them on the host
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     if (!full) {
         int any_miss = 0;
         if ((int) item_ct1.get_local_id(2) < k) {
             const int32_t id = ids[item_ct1.get_local_id(2)];
             strata::sys_store_mapped(plain, ids_out + item_ct1.get_local_id(2), id);
+            if (w_out != nullptr) w_out[item_ct1.get_local_id(2)] = w[item_ct1.get_local_id(2)];
             if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
         }
         if ((item_ct1.barrier(), sycl::any_of_group(sycl::ext::oneapi::this_work_item::get_work_group<3>(), any_miss))) {
@@ -697,6 +723,7 @@ __dpct_inline__ void doorbell_publish_res_kernel(
     if (i < k) {
         const int32_t id = ids[i];
         strata::sys_store_mapped(plain, ids_out + i, id);
+        if (w_out != nullptr) w_out[i] = w[i];
         part += dbx_payload_mix((uint32_t) id, (uint32_t) (n + i));
     }
     const uint32_t sum = sycl::reduce_over_group(item_ct1.get_group(), part, sycl::plus<uint32_t>());
@@ -749,7 +776,7 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class doorbell_publish_value_kernel_9bdb22>>(
+                dpct_kernel_name<class doorbell_publish_value_kernel_b2e8a0>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1024),
                                   sycl::range(1, 1, 1024)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -776,7 +803,7 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class doorbell_publish_kernel_8b5bad>>(
+                dpct_kernel_name<class doorbell_publish_kernel_84feed>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1024),
                                   sycl::range(1, 1, 1024)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -788,7 +815,7 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 }
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
-                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
+                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream, const float* weights, float* weights_out) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res: k too large\n"); std::exit(1); }
     static const bool full = [] { const char* v = std::getenv("STRATA_DOORBELL_CHECK"); return v != nullptr && v[0] == '1'; }();
     const bool fl = full;
@@ -805,12 +832,12 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class doorbell_publish_res_kernel_85b9b3>>(
+                dpct_kernel_name<class doorbell_publish_res_kernel_198038>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1024),
                                   sycl::range(1, 1, 1024)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     doorbell_publish_res_kernel(x, ids, d_res, n_expert, (int)n,
-                                                (int)k, x_out, ids_out, d_seq, fl, plain, pair);
+                                                (int)k, x_out, ids_out, d_seq, weights, weights_out, fl, plain, pair);
                 });
     }
     check_launch("doorbell_publish_res");
@@ -898,7 +925,7 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class copy_from_mapped_multi_kernel_66c71e>>(
+                dpct_kernel_name<class copy_from_mapped_multi_kernel_031038>>(
                 sycl::nd_range<3>(sycl::range(1, (unsigned)n, bx < 1 ? 1 : bx) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -918,7 +945,7 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class copy_i32_from_mapped_kernel_a44acc>>(
+                dpct_kernel_name<class copy_i32_from_mapped_kernel_c89926>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 128),
                                   sycl::range(1, 1, 128)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -943,7 +970,7 @@ void doorbell_ring(uint32_t* d_seq, void* stream) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         strata::q_of(stream)
-            ->parallel_for<dpct_kernel_name<class doorbell_ring_kernel_b862a4>>(
+            ->parallel_for<dpct_kernel_name<class doorbell_ring_kernel_9f4f29>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
                     doorbell_ring_kernel(d_seq);
@@ -965,7 +992,7 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
 
         strata::q_of(stream)
             ->parallel_for<
-                dpct_kernel_name<class rms_norm_weighted_kernel_b603f5>>(
+                dpct_kernel_name<class rms_norm_weighted_kernel_5e90ea>>(
                 sycl::nd_range<3>(sycl::range(1, 1, grid) *
                                       sycl::range(1, 1, warps_per_block * 32),
                                   sycl::range(1, 1, warps_per_block * 32)),

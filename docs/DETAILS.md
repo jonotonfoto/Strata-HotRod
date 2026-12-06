@@ -665,6 +665,8 @@ server, three server options (all off by default; also as keys in `strata-<model
 | `--before-load "cmd"` | `"before_load": "cmd"` or `["cmd", "arg"]` | a command run before the model is loaded again, e.g. one that unloads another server's model |
 | | `"before_load_timeout_s": 120` | how long that command may run (default 120 s). When it exits non-zero or times out (a peer that is not running makes `curl` exit 7), the free VRAM decides: with `min_free_vram_mib` set and not enough free, the model is **not** loaded and the request gets **503** with `Retry-After`; with room (or no limit set) it loads, with a warning in the log. `"before_load_strict": true` always refuses on a failure; `"before_load_ignore_failure": true` always loads |
 
+**A client that goes away without closing** (its IP address changed, its link dropped): on Linux, when its machine has acknowledged nothing for `"client_dead_s"` seconds (default 60, 0 off), its request is cancelled so the next one runs; TCP keep-alive covers the quiet stretches (a long prompt read, an answer that is not streamed).  A client that only stops reading is dropped after `"client_timeout_s"` (default 60; raise it for a remote client whose link stalls for longer).  On Windows only keep-alive and `"client_timeout_s"` apply.
+
 `POST /unload` unloads it now (`409` while a request is running; `POST /unload?wait=1` waits for the running turn first, up to 300 s, or `?wait=<seconds>`, so a second server can really free the card) and `POST /load` loads it ahead of a request (both
 with `Content-Type: application/json`, e.g. `curl -X POST -H "Content-Type: application/json" localhost:8080/unload`);
 `/health` says `"loaded"`, `/v1/models` lists it as `unloaded` (like llama.cpp's router), `/props` sets
@@ -931,6 +933,11 @@ print(r.choices[0].message.content)
   with no `"thinking"`, effort or budget thinks as the model's template does. `"anthropic_thinking": "on_request"` in
   `strata-<model>.json` renders such a request without thinking - Anthropic's own rule, and what Claude Code's short
   helper calls (a session title in a few dozen tokens) need; its real turns ask for thinking when it is on there.
+- **Anthropic's tool search (#4663).** A tool with `"defer_loading": true` is declared but not listed in the prompt; a
+  `tool_reference` block in a `tool_result` (a tool search's result) puts that tool's definition into the prompt where it
+  stands, in the form the tool list uses, so loading a tool leaves the prompt's start, and the prompt cache, unchanged.
+  Any other reference is left out, as before (a tool whose MCP server is gone must not fail the session). A call for a
+  deferred tool, loaded or not, is a tool call, as a call for any declared tool is.
 - **Streaming.** With `"stream": true` everything arrives as it is made: the thinking, the answer, and tool calls
   (the tool's name first, then its arguments piece by piece, like OpenAI and Anthropic do). While the model reads a
   long prompt the stream sends keep-alives, so agents do not time out; the server window prints progress every

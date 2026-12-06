@@ -35,7 +35,9 @@
 #include <filesystem>
 #include <system_error>
 #include <stdexcept>
+#include <system_error>
 #include <cstdio>
+#include <filesystem>
 #include <iterator>
 #include <cstdlib>
 #include <string>
@@ -112,11 +114,20 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
 }
 // One warp's top-10 of one token's 512 logits (the route_multi body, shared with the fused router below): lane = the warp's lane.
 // The logits are read through L2 (__ldcg), so a warp may read a row another CTA of the same launch just wrote.
+// A load through L2 (see route_warp_top10).  HIP has no float __ldcg: a relaxed device-scope atomic load is the same
+// visibility there (it bypasses the per-CU cache, which another workgroup's stores do not update).
+__device__ __forceinline__ float ld_l2(const float* p) {
+#if defined(__HIPCC__)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return __ldcg(p);
+#endif
+}
 __device__ __forceinline__ void route_warp_top10(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                                  float* __restrict__ weights, const int lane) {
     float values[16];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) values[i] = __ldcg(logits + lane + i * 32);
+    for (int i = 0; i < 16; ++i) values[i] = ld_l2(logits + lane + i * 32);
     __syncwarp();
     float maximum = -INFINITY;
 #pragma unroll
@@ -1442,14 +1453,17 @@ void route_pred_alloc(int64_t n_layers) {
     for (size_t i = 0; i < n; ++i) g_pred_host[i] = -1;
     note_scratch_dev();
 }
-bool route_pred_active() { return g_pred_host != nullptr; }
+// issue #10: like the router's other scratch, the look-ahead's buffers live on the GPU that allocated them; on any other GPU of a layer split
+// the accessors answer null (that stage runs without the look-ahead) - handing them out made the other stage's graph touch another device's
+// memory (an illegal address without peer access: "layer 0 never rang" on a 4080 + 2080 Ti split)
+bool route_pred_active() { return g_pred_host != nullptr && scratch_here(); }
 const int32_t* route_pred_host() { return g_pred_host; }
 int32_t* route_pred_dev(int64_t target_layer, int dist) {
     const int slot = route_pred_slot(dist);
-    return g_pred_dev && slot >= 0 ? g_pred_dev + ((size_t) target_layer * kRoutePredDists + (size_t) slot) * 80 : nullptr;
+    return g_pred_dev && slot >= 0 && scratch_here() ? g_pred_dev + ((size_t) target_layer * kRoutePredDists + (size_t) slot) * 80 : nullptr;
 }
-float* route_pred_logits() { return g_pred_logits; }
-float* route_pred_weights() { return g_pred_w; }
+float* route_pred_logits() { return scratch_here() ? g_pred_logits : nullptr; }
+float* route_pred_weights() { return scratch_here() ? g_pred_w : nullptr; }
 // SPEC-router-fuse step 1: the per-slot scratch (slot = route_pred_slot(dist)); slot 0 is route_pred_logits / route_pred_weights.
 float* route_pred_logits_at(int slot) { return g_pred_logits != nullptr && slot >= 0 && slot < kRoutePredDists ? g_pred_logits + (size_t) slot * 8 * 512 : nullptr; }
 float* route_pred_weights_at(int slot) { return g_pred_w != nullptr && slot >= 0 && slot < kRoutePredDists ? g_pred_w + (size_t) slot * 8 * 10 : nullptr; }
@@ -1827,19 +1841,37 @@ void route_want_alloc(size_t n) {
     note_scratch_dev();
 }
 float* route_want_layer(int64_t layer, int64_t n_expert) { return g_want && scratch_here() ? g_want + (size_t) (layer * n_expert) : nullptr; }
-bool route_want_active() { return g_want != nullptr; }
+static bool g_want_swaps = true;
+static double* g_want_rec = nullptr;
+bool route_want_active() { return g_want != nullptr && g_want_swaps; }
+void route_want_swaps(bool on) { g_want_swaps = on; }
+void route_want_record(double* dst, size_t n) { g_want_rec = dst != nullptr && n >= g_want_n ? dst : nullptr; }
 // A pick counted between the copy and the clear is lost: the counts are approximate by nature.
 void route_want_drain(float* usage, size_t n) {
     if (g_want == nullptr || usage == nullptr || n < g_want_n) return;
     std::vector<float> h(g_want_n);
     if (cudaMemcpy(h.data(), g_want, g_want_n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return;
     cudaMemset(g_want, 0, g_want_n * sizeof(float));
-    for (size_t i = 0; i < g_want_n; ++i) usage[i] += h[i];
+    if (g_want_swaps)
+        for (size_t i = 0; i < g_want_n; ++i) usage[i] += h[i];
+    if (g_want_rec != nullptr)
+        for (size_t i = 0; i < g_want_n; ++i) g_want_rec[i] += (double) h[i];
 }
 // ---- SPEC 13.40 (T5): the router's original top-10 per window row and layer ([layer][8 rows][10]), for counting only the rows whose input
 // token was kept.  The kernel writes it every window (rows beyond the window keep older values: the host reads only the kept rows).
 static int32_t* g_rows = nullptr;
 static int64_t g_rows_layers = 0;
+static bool g_rows_count = false;   // the record also feeds the swap round (STRATA_COUNT_KEPT); else it is only read (STRATA_PICK_TRACE)
+void route_rows_set_counting() { g_rows_count = true; }
+bool route_rows_counting() { return g_rows != nullptr && g_rows_count; }
+// The record of the last window ([layer][8 rows][10]), copied on a stream of its own: the window that wrote it has finished.
+bool route_rows_read(int32_t* out, int64_t n_layers) {
+    static cudaStream_t st = nullptr;
+    if (g_rows == nullptr || out == nullptr || n_layers > g_rows_layers) return false;
+    if (st == nullptr && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) { st = nullptr; return false; }
+    return cudaMemcpyAsync(out, g_rows, (size_t) n_layers * 80 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+           cudaStreamSynchronize(st) == cudaSuccess;
+}
 void route_rows_alloc(int64_t n_layers) {
     if (g_rows != nullptr || n_layers <= 0) return;
     if (cudaMalloc((void**) &g_rows, (size_t) n_layers * 8 * 10 * sizeof(int32_t)) != cudaSuccess) { g_rows = nullptr; return; }
@@ -1928,7 +1960,13 @@ __device__ __forceinline__ float la_block_sum(float v, float* sh) {
 }
 __device__ __forceinline__ unsigned long long la_now() {   // the GPU's clock (ns), for the timing only
     unsigned long long now;
+#if defined(STRATA_HIP_GFX906)
+    now = wall_clock64() * 40ull;   // gfx906: a 25 MHz wall clock -> ns (as verify_kernels.cu)
+#elif defined(__HIPCC__)
+    now = wall_clock64() * 10ull;   // gfx10.3 / gfx11 / gfx12: a constant 100 MHz counter -> ns
+#else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+#endif
     return now;
 }
 
@@ -2791,11 +2829,9 @@ static bool la_save_inst(LaLearn& s, const char* path, std::string& msg) {
     }
     const bool closed = std::fclose(f) == 0;
     if (!ok || !closed) { std::remove(tmp.c_str()); msg = "write failed"; return false; }
-    // LOCAL WINDOWS FIX: std::rename does not replace an existing file on Windows, so every save after the first failed with "rename failed";
-    // std::filesystem::rename replaces it (MoveFileEx / rename(2)), as the other writers in this codebase already rely on
-    std::error_code rename_ec;
-    std::filesystem::rename(tmp, path, rename_ec);
-    if (rename_ec) { std::remove(tmp.c_str()); msg = "rename failed"; return false; }
+    std::error_code ec;   // replaces an existing file on Windows too (std::rename does not; issue #8)
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) { std::remove(tmp.c_str()); msg = "rename failed"; return false; }
     return true;
 }
 bool la_learn_save(const char* path, std::string& msg) {

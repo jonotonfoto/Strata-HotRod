@@ -197,6 +197,12 @@ public:
     /// Plan v0.3 P5: whether `blob(layer, expert)` lies in page-locked, CUDA-registered memory, so an
     /// asynchronous host-to-device copy can DMA it directly (no staging copy on the CPU).
     virtual bool pinned(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+    /// STRATA_RING_DIRECT: the pointer copy_blob would copy this blob from, when that place is page-locked now (a DMA may read it
+    /// straight from RAM, no staging copy); null otherwise.  Bracketed by pinned_read_begin/end: a page-locked segment is not given
+    /// back (unlocked, madvise'd) while a read is between them.
+    virtual const uint8_t* pinned_blob(int64_t layer, int64_t expert) { (void) layer; (void) expert; return nullptr; }
+    virtual void pinned_read_begin() {}
+    virtual void pinned_read_end() {}
 
     /// True when every expert is held in VRAM or RAM, so no read from the files is ever needed and the file tier's read-ahead (the guesses
     /// queued for the I/O threads, the look-ahead's warm dispatch) has nothing to do.  Only the file-backed source can say yes (set when its RAM
@@ -261,7 +267,7 @@ public:
     virtual void prefetch(int64_t layer, const int64_t* experts, int64_t n) { (void) layer; (void) experts; (void) n; }
     /// CS-T: the experts of `layer` a predictor expects next - a source that reads a file may start reading their
     /// pages now, in the background.  Only warms: what `blob` returns is unchanged.  Default: nothing.
-    /// `pos`: each expert's position in the caller's guess list (STRATA_IO_GATE learns each position's use); nullptr: untracked
+    /// `pos`: each expert's position in the caller's guess list; nothing reads it since the read-ahead gate learner was removed (24 Nov 2026); nullptr: untracked
     virtual void warm(int64_t layer, const int64_t* experts, int64_t n, const int* pos = nullptr) { (void) layer; (void) experts; (void) n; (void) pos; }
     /// Whether `warm` does anything (the predictor is not run otherwise).
     virtual bool warms() const { return false; }
@@ -737,7 +743,8 @@ bool cross_swap_on();   ///< STRATA_CROSS_SWAP (on by default, =0 off): the adap
 int slot_share_factors(int n_layers, float* f);
 void layout_weights_init(const std::string& path, int n_layers, std::vector<float>& w);   ///< the saved per-layer layout weights (ratios, mean 1; ones when none); remembers them as the ones this layout uses
 void ls_set_sampled(bool on);   ///< the per-pick counters count every 16th window only (the cross-layer swap settled) or every window
-void layout_weights_save(int n_layers, const float* fac);   ///< writes the next start's weights: used x sqrt(miss factor), damped (see expert_source.cpp)   ///< the layers' factors; returns how many layers have enough picks for a real one
+void layout_weights_save(int n_layers, const float* fac);
+void layout_weights_save_counts(int n_layers, const int* cnt);   ///< the next start's weights = where the live cross-layer swap settled (each layer's resident count over the mean)   ///< writes the next start's weights: used x sqrt(miss factor), damped (see expert_source.cpp)   ///< the layers' factors; returns how many layers have enough picks for a real one
 uint32_t layer_mult_generation();   ///< moves when the multiplier table really changes; callers that copy it elsewhere ask again only then
 float layer_mult_shape(int64_t layer);   ///< the same multipliers divided by their mean: the shape only (the per-layer stand-in budget, STRATA_LAYER_SUB)
 /// The live per-layer thresholds (default with the default weight rule; STRATA_LAYER_LIVE=0 off): every layer starts at the configured threshold; a running histogram of the router weights
@@ -890,24 +897,6 @@ public:
     /// its layer's RAM tier, before any usage order, so its place goes to an expert the router still picks.  Serve thread only, set once.
     void set_mask_low(const std::vector<uint8_t>* mask) { mask_low_ = mask; }
     bool lookahead_promote() const { return promo_on_.load(std::memory_order_acquire); }
-    /// STRATA_PROMO_NETGAIN=1 (opt-in): the RAM tier's promotion compares an expert's recent miss rate with its victim's, instead of the
-    /// victim's usage < 1.0.  The decode dispatch calls this once per distinct missed expert of a layer (decode windows, any tier); a no-op
-    /// unless the rule is on.  Single writer (the serve thread); the io workers read the scores racily, as they read usage.
-    void note_decode_miss(int64_t layer, int64_t expert) {
-        if (!miss_score_.empty()) miss_score_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] += 1.0f;
-    }
-    bool promo_netgain() const { return !miss_score_.empty(); }
-    /// STRATA_PROMO_NETGAIN diagnostics: places holding a promotion not yet used, and how many of those are 300+ windows old (kPromoGrace)
-    void promo_flag_counts(uint64_t& flagged, uint64_t& expired) const {
-        flagged = expired = 0;
-        if (promo_flag_ == nullptr || promo_age_.empty()) return;
-        const uint32_t now = promo_epoch_.load(std::memory_order_relaxed);
-        for (size_t i = 0; i < promo_age_.size(); ++i)
-            if (promo_flag_[i].load(std::memory_order_relaxed) != 0) { ++flagged; if (now - promo_age_[i] >= 300u) ++expired; }
-    }
-    float miss_score_at(int64_t layer, int64_t expert) const {   // the decayed miss score (0 when the rule is off)
-        return miss_score_.empty() ? 0.0f : miss_score_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
-    }
     /// Serve thread, between windows, with no adaptive round in flight and nothing staged.  `busy` is indexed layer *
     /// n_expert + expert (true: on a GPU).  Returns the number of experts published.  Every queued entry is consumed.
     uint64_t publish_promotions(const std::vector<float>& usage, const std::vector<char>& busy);
@@ -1116,6 +1105,9 @@ public:
     /// VRAM. Never touches the resident complement or staging buffers. Disabled by default.
     uint64_t release(int64_t layer, int64_t expert) override;
     bool pinned(int64_t layer, int64_t expert) const override;
+    const uint8_t* pinned_blob(int64_t layer, int64_t expert) override;
+    void pinned_read_begin() override;
+    void pinned_read_end() override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
     bool transient(int64_t layer, int64_t expert) const override;
@@ -1201,8 +1193,6 @@ public:
         uint64_t blob_n = 0, blob_us = 0, blob_lock_us = 0, blob_wait_us = 0;   ///< blob() calls, their wall time, the stage_mu_ wait and the stage_cv_ wait inside
         uint64_t pf_calls = 0, pf_probe_us = 0, pf_fill_us = 0, pf_thread_us = 0;   ///< prefetch() calls (file tier, io prefetch): residency probes, fills, thread create/join (or pool hand-off) inside the fills
         uint64_t arr[2][6] = {};                             ///< STRATA_IO_ARRIVAL: [layers 0-1 | the rest][IoArrival]
-        uint64_t ra_held = 0, ra_issued = 0;                 ///< STRATA_IO_GATE: guesses held back by the gate, read ahead (totals)
-        uint64_t ra_used_d[3] = {}, ra_issued_d[3] = {};     ///< STRATA_IO_GATE: the decayed used and read-ahead counts by dist (1, 2, 4), summed over ranks
         uint64_t guess_cap = 0, guess_cap_min = 0, guess_cap_max = 0, guess_moves = 0;   ///< STRATA_IO_PF_THREADS=auto: the guess cap now, its range since start, moves
     };
     /// STRATA_IO_PF_THREADS=auto (opt-in, untested): the guess reads in flight move with the decode's own read times
@@ -1213,13 +1203,6 @@ public:
     /// STRATA_LA_TAIL_READ: the read-ahead queue's length and the I/O worker count (the queue is held to one guess per worker for ranks >= lo)
     size_t io_queue_depth();
     int io_workers() const { return io_threads_; }
-    /// STRATA_IO_GATE: the gate is on for this source (the read-ahead runs, so a guess can be held back)
-    bool io_gate() const { return io_gate_; }
-    bool ra_gate_on() const { return io_gate_ && io_pf_ && io_ahead_ && (direct_.empty() || io_overlay_active()); }
-    /// STRATA_IO_GATE: the drive's load now: reads in progress plus queued read-aheads (divide by io_workers())
-    size_t io_inflight();
-    /// STRATA_IO_GATE: whether a guess at position `pos` (dist slot * 10 + rank) is read ahead at this load; held back (counted) otherwise
-    bool ra_admit(int pos, double load);
     IoCounters io_counters() const;
     /// STRATA_PROMPT_LOOKAHEAD_IO: the prompt's blobs taken from a read-ahead stage buffer (take_read_ahead) and those read from the drive.
     uint64_t prompt_ra_hits() const { return prompt_ra_hits_.load(std::memory_order_relaxed); }
@@ -1230,6 +1213,15 @@ private:
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+#if defined(STRATA_GPU_SYCL)
+public:
+    /// The blob read from the model file(s) only, never from the RAM copy or an exchange buffer (STRATA_CHECK_SWAPS).
+    bool copy_blob_from_file(int64_t layer, int64_t expert, uint8_t* dst) const {
+        return base_ != nullptr && dst != nullptr && layer >= 0 && expert >= 0 && layer < n_layers_ && expert < n_expert_ &&
+               copy_from_files(layer, expert, dst);
+    }
+private:
+#endif
     bool open_gguf(std::string& err);
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     bool claim_stage(int64_t key, size_t& v, bool& fill, bool ahead = false);
@@ -1331,7 +1323,7 @@ private:
     std::mutex io_mu_;
     std::condition_variable io_cv_;
     /// (layer, expert) to read ahead; win: the decode window that predicted it; from: the layer whose look-ahead queued it
-    struct IoReq { int32_t first, second; uint32_t win; int32_t from; int32_t pos = -1; };   ///< pos: the guess's position (STRATA_IO_GATE), -1 untracked
+    struct IoReq { int32_t first, second; uint32_t win; int32_t from; };
     static constexpr uint32_t kNoWin = 0xFFFFFFFFu;   ///< IoReq::win of a guess the decode's dispatch did not queue (the prompt's)
     std::deque<IoReq> io_q_;                          ///< the read-ahead queue
     bool io_quit_ = false;
@@ -1363,19 +1355,7 @@ private:
     // ([0] layers 0-1 of a window, [1] the rest); see IoArrival
     bool io_arrival_ = false;
     std::atomic<uint64_t> io_arr_[2][6] = {};
-    // STRATA_IO_GATE=1: the read-ahead learns from its own outcome.  A guess's position is (dist slot: dist 1, 2, 4) x (rank 0-9); a read-ahead counts as
-    // issued when its worker starts the read and as used when a layer asks for its blob (claim_stage, take_read_ahead).  The counts are halved every
-    // 4096 issued, so they follow the text.  A guess is read ahead when its position's use rate (used + 1) / (issued + 2) is at least the drive's load
-    // ((reads in progress + queued) / workers): an idle drive reads every guess, a busy one only the guesses that are mostly used.  Unset: nothing changes.
-    bool io_gate_ = false;
-    static constexpr int kRaRanks = 10, kRaPos = 3 * kRaRanks;
-    std::atomic<uint32_t> ra_used_[kRaPos] = {}, ra_issued_[kRaPos] = {};   ///< written under stage_mu_
-    uint64_t ra_since_halve_ = 0;                     ///< read-aheads since the last halving (stage_mu_)
-    std::atomic<uint64_t> ra_held_{0}, ra_issued_total_{0};
-    std::atomic<int> io_busy_{0};                     ///< read-ahead workers in the middle of a read (with the queue: the drive's load)
-    void ra_issue(int pos);                           ///< stage_mu_ held
-    void ra_outcome(int pos);                         ///< stage_mu_ held: a layer used the blob read ahead from `pos`
-    std::vector<char> stage_pf_;                      ///< per stage buffer: filled ahead, not yet used by a layer (1: untracked; 2 + pos: a guess's position)
+    std::vector<char> stage_pf_;                      ///< per stage buffer: filled ahead, not yet used by a layer (1)
     // STRATA_IO_DEMAND_FIRST=1: prefetch() reserves a stage buffer for each blob the layer needs and does not have, and queues
     // it in io_dq_; the workers drain io_dq_ before the read-ahead queue.  stage_queued_: the reservation no worker has started
     // yet (a blob() asking for it reads it itself).  Unset: both stay empty and nothing changes.
@@ -1406,7 +1386,7 @@ private:
     /// `exact` false: four sampled pages (a blob is cached when they are; a handful of syscalls, not hundreds of pages' walk).
     uint64_t cached_bytes(int64_t layer, int64_t expert, uint64_t& total, bool exact = true) const;
     void io_worker();
-    void io_enqueue(int64_t layer, int64_t expert, int pos = -1);
+    void io_enqueue(int64_t layer, int64_t expert);
     void io_enqueue_demand(int64_t layer, int64_t expert);   // STRATA_IO_DEMAND_FIRST: ahead of the guesses
     void io_stop();
     const uint8_t* io_blob(int64_t layer, int64_t expert);
@@ -1495,10 +1475,6 @@ private:
     std::vector<std::vector<uint8_t>> promo_spare_;   ///< read buffers the io workers gave back (reused)
     std::unique_ptr<std::atomic<uint8_t>[]> promo_flag_;   ///< per (layer, expert): published by promotion, first demand read not yet seen
     std::unique_ptr<std::atomic<int>[]> promo_starved_;    ///< per layer: predictions that wanted a place the layer did not have
-    std::vector<float> miss_score_;                        ///< STRATA_PROMO_NETGAIN: per (layer, expert) decayed count of decode misses (empty: rule off)
-    std::vector<uint32_t> promo_age_;                      ///< STRATA_PROMO_NETGAIN: the window (promo_epoch_) a place was promoted in; a promotion unused for kPromoGrace windows may be a victim again
-    std::atomic<uint32_t> promo_epoch_{0};                 ///< STRATA_PROMO_NETGAIN: windows seen by publish_promotions
-    std::unique_ptr<std::atomic<float>[]> promo_starved_best_;   ///< STRATA_PROMO_NETGAIN: per layer: the best miss score among candidates that found no place
     std::atomic<uint64_t> promo_n_{0}, promo_hits_{0}, promo_skips_{0};
     std::atomic<bool> promo_pause_{false};   // give_back_ram is releasing + madvise-ing places: the io thread takes none
     detail::ExchangeStorage exchange_storage_; // authoritative when active; original arenas still own memory
@@ -1513,6 +1489,7 @@ private:
     /// madvise's a place in it); `parked`: the places give_back_ram parked in it (registered again when none is left).
     struct PinSeg { uint64_t lo = 0, hi = 0; const uint8_t* dev = nullptr; bool reg = false; int parked = 0; };
     std::vector<PinSeg> pin_segs_;            ///< ascending by lo; only segments registered at pin time are listed
+    std::atomic<int> pin_reads_{0};           ///< STRATA_RING_DIRECT: DMA reads of a registered segment in flight (pin_seg_unregister waits for 0)
     bool pin_segs_on_ = false;
     void pin_segs_build(uint64_t bytes, uint64_t reserve);
     bool pin_seg_register(PinSeg& s);         ///< cudaHostRegister + device alias of [lo, hi); false: left pageable

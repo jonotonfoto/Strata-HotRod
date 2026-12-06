@@ -4,14 +4,18 @@ A short list of documented keys can be read and changed from Strata's own page (
 else in the file - the keys setup writes, the network and security keys (host, api_key, cors_origins,
 trusted_origins, allowed_hosts), the MCP servers and before_load (which run programs), sampling keys not listed
 here - is kept as it is: a change touches only the keys it names (as setup run again keeps the user's keys, #629).
-The earlier file is kept as strata-<model>.json.bak.  The server reads the config when it starts, so a change is
-used from the next start on.
+The earlier file is kept as strata-<model>.json.bak.  The server reads the config when it starts: the rows marked
+"reload" (RELOAD_KEYS, and the engine switches of SWITCHES that say so) are used when POST /reload restarts the engine
+(the About page's Reload button); the others, marked "full", need Strata to start again.
 """
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+
+from serve import engine_switches
+
 
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
 # of the "sampling" block, ("arg", flag) for an engine option kept in "args".
@@ -38,6 +42,102 @@ EDITABLE = [
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
 
+# Limits and defaults the switches are built from.  Nothing else is typed into the page: the buttons, their words and the
+# default shown in each help line come from these names and from the code they cite.
+PARALLEL_MAX = 8        # serve/server.py: the batch window of an engine (kVerifyMaxT rows); a larger --batch is capped there
+DEEPSEEK_SLOTS = 2      # src/dsv41/ds4_batch.hpp:15 kSlots: the DeepSeek engine refuses --batch above it (ds4_main.cpp:2536)
+PARALLEL_DEFAULT = 1    # serve/server.py parallel_args: absent or 1 = one request at a time
+CLIENT_TIMEOUT_S = 60.0   # serve/server.py: the default of "client_timeout_s" (seconds)
+CLIENT_DEAD_S = 60.0      # serve/server.py: the default of "client_dead_s" (seconds; 0 = off)
+KV_GROW_DEFAULT = True    # src/dsv41/ds4_model.hpp:44 (Options::kv_grow = true)
+DSPARK_DEFAULT = "auto"   # src/dsv41/ds4_model.hpp:65 (dspark_auto = true; ds4_main.cpp:2466-2471 reads --dspark)
+PICTURES_DEFAULT = "on"   # src/dsv41/ds4_model.hpp:78 (vision = true; ds4_main.cpp:2482 reads --vision)
+
+# The words each engine reads, with the labels of the page.  The code that reads them: kv_grow ds4_main.cpp:2449-2450;
+# dspark ds4_main.cpp:2466-2471 (on and off are offered; none and auto are not); pictures ds4_main.cpp:2482; drafting
+# serve/server.py engine_args -> strata_control/drafting.py apply (MODES, DRAFTERS).
+WORDS = {
+    "kv_grow": [(True, "On"), (False, "Off")],
+    "dspark": [("on", "On"), ("off", "Off")],
+    "pictures": [("on", "On"), ("off", "Off")],
+}
+
+# The engine switches of the About page: buttons, not fields.  Each key takes one of its options, or None ("default"): the key is
+# taken out of the config and the engine's own default applies.  "kind": "toggle" (a pure on/off: WORDS holds the on word first),
+# "words" (fixed words, WORDS: a choice of three or more with the default), "count" (the batch: 2 up to the most the engine runs),
+# "number" (a free number: min, min_open, off = 0 allowed).  "arch": the switch exists for that engine
+# only (serve/server.py reads it there).  "flag": the switch is the engine option `flag` in "args" (the word after it), not a
+# top-level key.  "restart": "reload" = the Reload button applies it; "full" = it is read when Strata starts.
+SWITCHES = {
+    "kv_grow": {"kind": "toggle", "arch": "deepseek41", "restart": "reload", "default": KV_GROW_DEFAULT,
+                "help": "The conversation cache grows as a conversation grows."},
+    "parallel": {"kind": "count", "restart": "reload", "default": PARALLEL_DEFAULT,
+                 "help": "How many requests the engine decodes together (--batch)."},
+    "dspark": {"kind": "words", "flag": "--dspark", "arch": "deepseek41", "restart": "reload", "default": DSPARK_DEFAULT,
+               "help": "DeepSeek's own drafter. A pack that holds no drafter tensors never drafts."},
+    "pictures": {"kind": "toggle", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,
+                 "help": "Reads pictures with the engine's own tower; off refuses them."},
+    "client_dead_s": {"kind": "number", "restart": "reload", "default": CLIENT_DEAD_S, "min": 0.0, "min_open": False, "off": True,
+                      "help": "Seconds of silence from a client's machine before its request is cancelled; 0 (off) never cancels."},
+    "client_timeout_s": {"kind": "number", "restart": "reload", "default": CLIENT_TIMEOUT_S, "min": 0.0, "min_open": True, "off": False,
+                         "help": "Seconds a client may stop reading or sending before it is dropped."},
+}
+# the keys above the Reload button applies (the engine's start arguments and environment); every other key of EDITABLE is read
+# when the server starts (it is labelled "full" on the page)
+RELOAD_KEYS = {"vram_reserve_mib", "engine_silence_s", "effort_position"}
+SPEC.update({k: ("argword", s["flag"]) if "flag" in s else "switch" for k, s in SWITCHES.items()})
+SWITCHES.update(engine_switches.switches())            # the engine's own settings (env and flags): rows of data
+SPEC.update({k: ("engine", k) for k, s in SWITCHES.items() if "write" in s})
+
+
+def options_of(key: str, cfg: dict | None = None) -> list:
+    """The buttons of a switch that has them, as (value, label): the engine's words; for the batch, 2 up to the most this engine
+    runs (DeepSeek: DEEPSEEK_SLOTS, the others: PARALLEL_MAX), and the saved count when the file holds one beyond that."""
+    s = SWITCHES[key]
+    if "write" in s:
+        if s["kind"] == "toggle":
+            return [(True, "On"), (False, "Off")]
+        if s["kind"] == "words":
+            return [(v, "Off" if v == "0" else str(v)) for v in s["values"]]
+        return []
+    if s["kind"] in ("toggle", "words"):
+        return WORDS[key]
+    if s["kind"] != "count":
+        return []
+    cap = DEEPSEEK_SLOTS if (cfg or {}).get("arch") == "deepseek41" else PARALLEL_MAX
+    out = [(n, f"{n} at once") for n in range(2, cap + 1)]
+    saved = (cfg or {}).get("parallel")
+    if isinstance(saved, int) and not isinstance(saved, bool) and saved >= 2 and saved > cap:
+        out.append((saved, f"{saved} at once"))
+    return out
+
+
+def default_text(key: str) -> str:
+    """What the default is, in words, from the switch's constant."""
+    s = SWITCHES[key]
+    d = s["default"]
+    if s["kind"] == "count":
+        return "one request at a time" if d == PARALLEL_DEFAULT else str(d)
+    if "write" in s:
+        if d is None:
+            return "chosen by the engine"
+        if isinstance(d, bool):
+            return "on" if d else "off"
+        return (str(int(d)) if d.is_integer() else f"{d:g}") if isinstance(d, float) else str(d)
+    if s["kind"] == "number":
+        return f"{d:g} s"
+    if isinstance(d, bool):
+        return "on" if d else "off"
+    return str(d)
+
+
+def _option(key: str, v, options) -> object:
+    """The option `v` names (a bool only matches a bool: 0 is not False), or a ValueError listing them."""
+    for value, _ in options:
+        if v == value and isinstance(v, bool) == isinstance(value, bool):
+            return value
+    raise ValueError(f"{key}: expected default (null) or one of {', '.join(str(x) for x, _ in options)}, not {v!r}")
+
 
 def _arg(cfg: dict, flag: str):
     a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
@@ -47,14 +147,88 @@ def _arg(cfg: dict, flag: str):
     return None
 
 
+def _engine_value(cfg: dict, key: str):
+    """An engine setting as the page shows it (None: not set)."""
+    s = SWITCHES[key]
+    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+    if s["write"] == "flag":
+        if s["off_flag"] and s["off_flag"] in args:
+            return False
+        return True if s["on_flag"] in args else None
+    if s["write"] == "arg":
+        raw = _arg(cfg, key)
+    else:
+        env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        raw = env.get(key)
+    if raw is None or str(raw).strip() == "":
+        return None
+    raw = str(raw)
+    if s["kind"] == "toggle":
+        return raw != s["off"]
+    if s["kind"] == "number":
+        try:
+            return float(raw)
+        except ValueError:
+            return None                                # "auto": the engine chooses
+    return raw
+
+
+def _engine_write(cfg: dict, key: str, v) -> None:
+    """Set (or, v None, take out) an engine setting in the config being built."""
+    s = SWITCHES[key]
+    if s["write"] == "env":
+        env = dict(cfg.get("env") or {})
+        if v is None:
+            env.pop(key, None)
+        elif s["kind"] == "toggle":
+            env[key] = s["on"] if v else s["off"]
+        elif s["kind"] == "number":
+            env[key] = str(int(v)) if float(v).is_integer() and abs(v) < 1e15 else repr(float(v))
+        else:
+            env[key] = str(v)
+        cfg["env"] = env
+        return
+    args = list(cfg.get("args") or [])
+    if s["write"] == "flag":
+        args = [a for a in args if a not in (s["on_flag"], s["off_flag"])]
+        flag = None if v is None else s["on_flag"] if v else s["off_flag"]
+        if flag:
+            args.append(flag)
+    else:
+        text = None if v is None else str(int(v)) if s["kind"] == "number" and float(v).is_integer() else str(v)
+        if key in args[:-1]:
+            i = args.index(key)
+            if text is None:
+                del args[i:i + 2]
+            else:
+                args[i + 1] = text
+        elif text is not None:
+            args += [key, text]
+    cfg["args"] = args
+
+
 def value_of(cfg: dict, key: str):
     kind = SPEC[key]
+    if isinstance(kind, tuple) and kind[0] == "engine":
+        return _engine_value(cfg, key)
     if isinstance(kind, tuple) and kind[0] == "sampling":
         s = cfg.get("sampling")
         return s.get(key.split(".", 1)[1]) if isinstance(s, dict) else None
-    if isinstance(kind, tuple) and kind[0] == "arg":
+    if isinstance(kind, tuple) and kind[0] in ("arg", "argword"):
         return _arg(cfg, kind[1])
     return cfg.get(key)
+
+
+def reload_state(cfg: dict) -> dict:
+    """The values POST /reload applies, as this config has them (a default written out counts as not set).  The page's
+    Reload key is active when the saved file's differ from those the engine was started with."""
+    keys = set(RELOAD_KEYS) | {k for k, s in SWITCHES.items() if s["restart"] == "reload" and applies(k, cfg)}
+    out = {}
+    for k in sorted(keys):
+        if k in SPEC:
+            v = value_of(cfg, k)
+            out[k] = None if k in SWITCHES and v == SWITCHES[k]["default"] else v
+    return out
 
 
 def view(cfg: dict, path: str | Path) -> dict:
@@ -64,9 +238,36 @@ def view(cfg: dict, path: str | Path) -> dict:
         k = kind[0] if isinstance(kind, tuple) else kind
         out.append({"key": key, "value": value_of(cfg, key), "help": help_,
                     "kind": "number" if k in ("sampling", "arg", "int>=0", "num>=0") else k,
+                    "restart": "reload" if key in RELOAD_KEYS else "full",
                     **({"choices": kind[1]} if k == "enum" else {})})
-    return {"file": Path(path).name, "keys": out,
-            "note": "Saved to the run config; used from the next start of the model."}
+    switches = []
+    for k, s in SWITCHES.items():
+        if not applies(k, cfg):
+            continue
+        opts = options_of(k, cfg)
+        v = value_of(cfg, k)
+        if v == s["default"] and v not in [o for o, _ in opts] and s["kind"] != "toggle":
+            v = None                                   # the engine's own default, written out (setup writes "auto" or "on")
+        item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"], "default": s["default"],
+                "default_text": default_text(k), "help": f"{s['help']} Default: {default_text(k)}.",
+                "options": [[o, label] for o, label in opts]}
+        if "title" in s:
+            item["title"] = s["title"]
+            item["default_value"] = s["default"]
+        if s["kind"] == "number":
+            item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "default_value": s["default"]})
+        switches.append(item)
+    return {"file": Path(path).name, "keys": out, "switches": switches,
+            "note": "Saved to the run config. Reload restarts the engine with it; a row marked full needs Strata to start again."}
+
+
+def applies(key: str, cfg: dict) -> bool:
+    """A switch that this engine reads (an arch-only switch is not offered for another model)."""
+    arch = SWITCHES[key].get("arch")
+    other = SWITCHES[key].get("not_arch")
+    if other is not None and (cfg or {}).get("arch") == other:
+        return False
+    return arch is None or (cfg or {}).get("arch") == arch
 
 
 def _number(key, v, whole=False, lo=0.0, hi=None, lo_open=False):
@@ -83,6 +284,20 @@ def check(key: str, v, cfg: dict):
         raise ValueError(f"{key!r} cannot be changed here (only the keys the Settings view lists)")
     if v is None:
         return None
+    if key in SWITCHES:
+        s = SWITCHES[key]
+        if not applies(key, cfg):
+            raise ValueError(f"{key} is for the {s['arch']} engine only")
+        if s["kind"] == "text":                        # the router's ranks, low-high
+            parts = str(v).split("-")
+            if not (len(parts) == 2 and all(p.strip().isdigit() for p in parts) and int(parts[0]) <= int(parts[1])):
+                raise ValueError(f"{key}: expected two whole numbers as low-high, not {v!r}")
+            return f"{int(parts[0])}-{int(parts[1])}"
+        if s["kind"] == "number" and s.get("whole") and v != int(v):
+            raise ValueError(f"{key}: expected a whole number, not {v!r}")
+        if s["kind"] == "number":                      # the same rule the server applies to the file's own value
+            return float(_number(key, v, lo=s["min"], lo_open=s["min_open"]))
+        return _option(key, v, options_of(key, cfg))
     kind = SPEC[key]
     k = kind[0] if isinstance(kind, tuple) else kind
     if k == "bool":
@@ -123,13 +338,18 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
     if not isinstance(changes, dict) or not changes:
         raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
     checked = {k: check(k, v, cfg) for k, v in changes.items()}
+    for k, v in checked.items():                       # a number typed that is the default: the key is taken out
+        if k in SWITCHES and SWITCHES[k]["kind"] == "number" and v is not None and v == SWITCHES[k]["default"]:
+            checked[k] = None
     new = json.loads(json.dumps(cfg))                  # a deep copy: the caller's dict is left alone
     changed = []
     for key, v in checked.items():
         if value_of(new, key) == v:
             continue
         kind = SPEC[key]
-        if isinstance(kind, tuple) and kind[0] == "sampling":
+        if isinstance(kind, tuple) and kind[0] == "engine":
+            _engine_write(new, key, v)
+        elif isinstance(kind, tuple) and kind[0] == "sampling":
             s = dict(new.get("sampling") or {}) if isinstance(new.get("sampling"), dict) else {}
             sub = key.split(".", 1)[1]
             if v is None:
@@ -140,7 +360,7 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
                 new["sampling"] = s
             else:
                 new.pop("sampling", None)
-        elif isinstance(kind, tuple) and kind[0] == "arg":
+        elif isinstance(kind, tuple) and kind[0] in ("arg", "argword"):
             a = list(new.get("args") or [])
             flag = kind[1]
             if flag in a[:-1]:

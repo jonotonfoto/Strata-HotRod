@@ -512,7 +512,7 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
 # matches is rendered with the arguments in the order the model wrote them; keys and values never change, only their
 # order.  Off (the default), nothing is remembered and the arguments are used exactly as sent.
 TOOL_ARGS_KEY_ORDER = os.environ.get("STRATA_TOOL_ARGS_ORDER") == "1"
-_TOOL_CALLS_MAX = 512                                       # the most generated calls kept; the oldest is dropped first
+_TOOL_CALLS_MAX = 512                                       # the calls last generated or asked for kept; the one not asked for longest is dropped first
 _TOOL_CALL_ARGS: "OrderedDict[tuple, dict]" = OrderedDict()  # (tool name, canonical json) -> the arguments as generated
 _TOOL_CALL_ARGS_LOCK = threading.Lock()
 
@@ -527,8 +527,9 @@ def _canonical_args(name: str, arguments: dict) -> tuple:
 def remember_tool_call(name, arguments) -> None:
     """A call this server generated -> remembered with the arguments in the order the model wrote them (nested objects
     included), under the canonical key (config "tool_args_key_order"; with the switch off this does nothing).  The
-    last _TOOL_CALLS_MAX calls are kept, the oldest dropped.  A failure here is never fatal: the call just is not
-    remembered, and the arguments are restored by the schema's order or not at all."""
+    _TOOL_CALLS_MAX calls last generated or asked for are kept; the one not asked for longest is dropped.  A failure
+    here is never fatal: the call just is not remembered, and the arguments are restored by the schema's order or not
+    at all."""
     if not TOOL_ARGS_KEY_ORDER:
         return
     try:
@@ -544,13 +545,19 @@ def remember_tool_call(name, arguments) -> None:
 
 def _remembered_args(name: str, arguments: dict):
     """The arguments this server generated for the same call (the same name, the same canonical key), in the order the
-    model wrote them; None when there is no such call remembered."""
+    model wrote them; None when there is no such call remembered.  A hit counts as an ask: the entry moves to the end
+    of the queue, so a call a client keeps asking for is not the one dropped.  A copy is handed out: changing it never
+    changes what is remembered."""
     try:
         key = _canonical_args(name, arguments)
     except (TypeError, ValueError):
         return None
     with _TOOL_CALL_ARGS_LOCK:
-        return _TOOL_CALL_ARGS.get(key)
+        stored = _TOOL_CALL_ARGS.get(key)
+        if stored is None:
+            return None
+        _TOOL_CALL_ARGS.move_to_end(key)
+        return copy.deepcopy(stored)
 
 
 def _schema_order(arguments: dict, prop_names) -> dict:

@@ -145,6 +145,38 @@ class SwitchOn(FlagCase):
         self.assertNotIn(first, fe._TOOL_CALL_ARGS)              # the oldest is dropped
         self.assertIn(last, fe._TOOL_CALL_ARGS)
 
+    def test_a_changed_result_does_not_change_the_memory(self):
+        gen = {"path": "a.txt", "meta": {"n": 2, "keys": ["z", "a"]}, "content": "text"}
+        fe.remember_tool_call("write_file", gen)
+        sent = json.dumps(gen, sort_keys=True, separators=(",", ":"))
+        args = tool_arguments(sent, "write_file")
+        self.assertEqual(list(args), ["path", "meta", "content"])   # the model's order, not the sorted one
+        args["meta"]["keys"].append("m")                            # change what came back ...
+        args["new"] = 1
+        again = tool_arguments(sent, "write_file")
+        self.assertEqual(again, gen)                                # ... the memory still holds the call as generated
+        self.assertEqual(list(again), ["path", "meta", "content"])
+        self.assertEqual(list(again["meta"]), ["n", "keys"])        # the nested order too
+        self.assertEqual(again["meta"]["keys"], ["z", "a"])
+
+    def test_a_call_still_asked_for_is_kept(self):
+        x_gen = {"content": "x", "path": "x.txt"}                   # the model's order: content, path
+        y_gen = {"content": "y", "path": "y.txt"}
+        fe.remember_tool_call("write_file", x_gen)
+        fe.remember_tool_call("write_file", y_gen)
+        orders = {"write_file": ["path", "content"]}                # the schema gives the other order
+        x_sent = json.dumps(x_gen, sort_keys=True, separators=(",", ":"))
+        for i in range(fe._TOOL_CALLS_MAX + 100):
+            fe.remember_tool_call("f", {"i": i})
+            if i % 50 == 49:                                        # every 50 fillers X is asked for
+                args = tool_arguments(x_sent, "write_file", orders)
+                self.assertEqual(list(args), ["content", "path"])   # still the model's order
+        args = tool_arguments(x_sent, "write_file", orders)
+        self.assertEqual(list(args), ["content", "path"])           # X kept: a client kept asking for it
+        y_sent = json.dumps(y_gen, sort_keys=True, separators=(",", ":"))
+        args = tool_arguments(y_sent, "write_file", orders)
+        self.assertEqual(list(args), ["path", "content"])           # Y never asked for: dropped, the schema's order
+
 
 class Route(FlagCase):
     """The real path over HTTP: the call the server generates is remembered (the cut() hook in Service._run), and the
